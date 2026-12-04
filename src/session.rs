@@ -242,9 +242,10 @@ pub struct Billing {
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Transcript {
     pub path: Option<String>,
-    /// `present`, `zstd`, `missing`, `damaged` (Codex: a segment failed to
-    /// open or decompress part-way) or `incomplete` (Codex: earlier segments exist
-    /// but the recorded newest one does not).
+    /// `present`, `zstd`, `missing`, `turn-items` (Antigravity: `transcript.jsonl`
+    /// rotated and activity reconstructed from T3 `orchestration_v2_projection_turn_items`),
+    /// `damaged` (Codex: a segment failed to open or decompress part-way) or
+    /// `incomplete` (Codex: earlier segments exist but the recorded newest one does not).
     pub status: String,
     pub lines: u64,
     pub bad_lines: u64,
@@ -261,7 +262,7 @@ pub struct Transcript {
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Spawn {
-    /// `claude-task`, `codex-spawn`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent).
+    /// `claude-task`, `codex-spawn`, `antigravity-subagent`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent).
     pub mechanism: String,
     pub agent_type: Option<String>,
     pub depth: Option<u64>,
@@ -282,8 +283,9 @@ pub struct T3Info {
     /// Native sessions this thread maps to, as `<source>:<id>`.
     pub linked: Vec<String>,
     /// `thread-ref` (provider-thread reference), `agent-ref` (provider-native
-    /// Claude subagent id), `turn-ref` (weaker, through provider turn ids) or
-    /// `none`.
+    /// Claude or Antigravity subagent id), `turn-ref` (weaker, through provider
+    /// turn ids), `turn-items` (Antigravity rotated-log fallback from T3 turn items)
+    /// or `none`.
     pub link_basis: String,
     /// Linked ids that the scan found no transcript or record for.
     pub unresolved_links: Vec<String>,
@@ -292,7 +294,7 @@ pub struct T3Info {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Session {
     pub schema: String,
-    /// `claude`, `codex` or `t3`.
+    /// `claude`, `codex`, `antigravity` or `t3`.
     pub source: String,
     pub id: String,
     /// `main` or `subagent`.

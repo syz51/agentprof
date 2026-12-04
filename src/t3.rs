@@ -1,8 +1,8 @@
 //! T3 Code orchestrator: the `orchestration_v2_projection_*` tables of
 //! `statev2.sqlite`. T3 records runs and their status but no tokens; tokens
-//! come from the native Claude or Codex session a thread links to.
+//! come from the native Claude, Codex or Antigravity session a thread links to.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -21,6 +21,11 @@ pub enum Link {
     Turn { source: String, id: String },
     /// Claude subagent id, from a provider-native subagent thread id.
     ClaudeAgent { id: String },
+    /// Antigravity subagent conversation UUID, from a subagent thread's turn items.
+    AntigravityAgent {
+        id: String,
+        parent_id: Option<String>,
+    },
 }
 
 pub struct T3Thread {
@@ -28,6 +33,21 @@ pub struct T3Thread {
     pub links: Vec<Link>,
     /// Run intervals (startedAt, completedAt) in Unix milliseconds.
     pub intervals: Vec<(i64, i64)>,
+    /// Absolute working directory (un-tilded) for native session path resolution.
+    pub raw_cwd: Option<String>,
+    /// True when `orchestration_v2_projection_turn_items` has rows for this thread.
+    pub has_turn_items: bool,
+}
+
+/// One row from `orchestration_v2_projection_turn_items`, used as a fallback
+/// when an Antigravity `transcript.jsonl` file has been rotated.
+#[derive(Debug, Clone)]
+pub struct TurnItem {
+    pub ordinal: i64,
+    pub kind: String,
+    pub status: String,
+    pub updated_at: String,
+    pub payload_json: String,
 }
 
 pub struct T3Data {
@@ -42,8 +62,73 @@ fn source_of(driver: &str) -> Option<&'static str> {
     match driver {
         "claudeAgent" | "claude" => Some("claude"),
         "codex" => Some("codex"),
+        "antigravity" => Some("antigravity"),
         _ => None,
     }
+}
+
+fn is_uuid_like(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
+/// Extracts `(parent_uuid, child_uuid)` from an Antigravity subagent turn-item
+/// id or `nativeItemRef.nativeId`:
+/// `turn-item:provider:antigravity:...:<parent_uuid>:call_<digits>:transcript:<child_uuid>:step:...`.
+pub fn extract_antigravity_transcript_link(id: &str) -> Option<(Option<String>, String)> {
+    let dec = percent_decode(id);
+    if !dec.contains("provider:antigravity") {
+        return None;
+    }
+    let (before, after) = dec.split_once(":transcript:")?;
+    let child = after.split(':').next()?;
+    if !is_uuid_like(child) {
+        return None;
+    }
+    let parent = before
+        .rsplit(':')
+        .find(|seg| is_uuid_like(seg))
+        .map(str::to_string);
+    Some((parent, child.to_string()))
+}
+
+/// True when `id` explicitly names a provider other than `antigravity`.
+fn names_other_provider(id: &str) -> bool {
+    let Some((_, rest)) = id.split_once(":provider:") else {
+        return false;
+    };
+    let driver = rest.split(':').next().unwrap_or("");
+    !driver.is_empty() && driver != "antigravity"
+}
+
+/// Extracts the Antigravity conversation UUID from a turn item's
+/// `provider_turn_id` or `turn_item_id`, if one is encoded there.
+fn antigravity_uuid_in_item(turn_item_id: &str, provider_turn_id: Option<&str>) -> Option<String> {
+    if let Some((_, child)) = extract_antigravity_transcript_link(turn_item_id) {
+        return Some(child);
+    }
+    if let Some(pt) = provider_turn_id {
+        let dec = percent_decode(pt);
+        if dec.contains("provider:antigravity")
+            && let Some(u) = dec.split(':').find(|seg| is_uuid_like(seg))
+        {
+            return Some(u.to_string());
+        }
+    }
+    let dec = percent_decode(turn_item_id);
+    if dec.contains("provider:antigravity")
+        && let Some(u) = dec.split(':').find(|seg| is_uuid_like(seg))
+    {
+        return Some(u.to_string());
+    }
+    None
 }
 
 /// Decodes `%XX` escapes once.
@@ -274,6 +359,36 @@ pub fn load(
     let mut turn_st = conn.prepare(
         "select payload_json from orchestration_v2_projection_provider_turns where thread_id = ?1",
     )?;
+    let mut ti_threads: HashSet<String> = HashSet::new();
+    let mut ag_sub_links: HashMap<String, Vec<(Option<String>, String)>> = HashMap::new();
+    if table_exists(conn, "orchestration_v2_projection_turn_items")? {
+        let mut st = conn.prepare(
+            "select distinct ti.thread_id
+             from orchestration_v2_projection_turn_items ti
+             join orchestration_v2_projection_threads t on t.thread_id = ti.thread_id
+             where t.project_id = ?1",
+        )?;
+        for r in st.query_map([&pid], |r| r.get::<_, String>(0))? {
+            ti_threads.insert(r?);
+        }
+        let mut st = conn.prepare(
+            "select ti.thread_id, ti.turn_item_id
+             from orchestration_v2_projection_turn_items ti
+             join orchestration_v2_projection_threads t on t.thread_id = ti.thread_id
+             where t.project_id = ?1 and ti.turn_item_id like '%provider:antigravity%transcript%'",
+        )?;
+        for r in st.query_map([&pid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })? {
+            let (tid, tiid) = r?;
+            if let Some(link) = extract_antigravity_transcript_link(&tiid) {
+                let entry = ag_sub_links.entry(tid).or_default();
+                if !entry.iter().any(|(_, c)| c == &link.1) {
+                    entry.push(link);
+                }
+            }
+        }
+    }
 
     let mut threads = Vec::new();
     for row in rows {
@@ -295,12 +410,8 @@ pub fn load(
         }
         s.match_basis = "t3-project".into();
         s.client = Some("t3-code".into());
-        s.cwd = row
-            .payload
-            .worktree_path
-            .as_deref()
-            .map(tilde)
-            .or(root.as_deref().map(tilde));
+        let raw_cwd = row.payload.worktree_path.clone().or_else(|| root.clone());
+        s.cwd = raw_cwd.as_deref().map(tilde);
         if include_titles {
             s.title = row.title.clone();
         }
@@ -342,7 +453,11 @@ pub fn load(
             let effort = p
                 .model_selection
                 .as_ref()
-                .and_then(|m| m.options.iter().find(|o| o.id.as_deref() == Some("effort")))
+                .and_then(|m| {
+                    m.options
+                        .iter()
+                        .find(|o| matches!(o.id.as_deref(), Some("effort" | "thought_level")))
+                })
                 .and_then(|o| o.value.as_ref())
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown")
@@ -450,9 +565,27 @@ pub fn load(
                 && !n.starts_with("pending")
                 && !n.starts_with("turn:")
             {
-                links.push(Link::Turn {
-                    source: src.into(),
-                    id: n,
+                if src == "antigravity"
+                    && let Some((head, _)) = n.split_once(":turn:")
+                    && is_uuid_like(head)
+                {
+                    links.push(Link::Thread {
+                        source: src.into(),
+                        id: head.to_string(),
+                    });
+                } else {
+                    links.push(Link::Turn {
+                        source: src.into(),
+                        id: n,
+                    });
+                }
+            }
+        }
+        if is_subagent && let Some(sub_links) = ag_sub_links.get(&row.id) {
+            for (parent_id, id) in sub_links {
+                links.push(Link::AntigravityAgent {
+                    id: id.clone(),
+                    parent_id: parent_id.clone(),
                 });
             }
         }
@@ -463,10 +596,13 @@ pub fn load(
                 .push("native thread id taken from the T3 thread or provider-thread id".into());
         }
         s.t3 = Some(info);
+        let has_turn_items = ti_threads.contains(&row.id);
         threads.push(T3Thread {
             session: s,
             links,
             intervals,
+            raw_cwd,
+            has_turn_items,
         });
     }
 
@@ -495,6 +631,75 @@ pub fn load(
         threads,
         sql_runs,
     }))
+}
+
+fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
+    let found: Option<String> = conn
+        .query_row(
+            "select name from sqlite_master where type = 'table' and name = ?1",
+            [name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(found.is_some())
+}
+
+/// Loads `orchestration_v2_projection_turn_items` rows for one Antigravity
+/// conversation (`native_uuid`) on `thread_id`, ordered by `ordinal`.
+///
+/// Items naming another provider or another Antigravity conversation UUID are
+/// excluded. Unscoped items (e.g. `user_message` without a `provider_turn_id`)
+/// are included only when `exclusive` is true (this thread links to no other
+/// native session or provider), preventing double counting across multi-session
+/// or multi-provider T3 threads. Returns an empty vector when the table does
+/// not exist.
+pub fn load_turn_items(
+    conn: &Connection,
+    thread_id: &str,
+    native_uuid: &str,
+    exclusive: bool,
+) -> Result<Vec<TurnItem>> {
+    if !table_exists(conn, "orchestration_v2_projection_turn_items")? {
+        return Ok(Vec::new());
+    }
+    let mut st = conn.prepare(
+        "select turn_item_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json
+         from orchestration_v2_projection_turn_items
+         where thread_id = ?1
+         order by ordinal",
+    )?;
+    let mut out = Vec::new();
+    let rows = st.query_map([thread_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            TurnItem {
+                ordinal: r.get(3)?,
+                kind: r.get(4)?,
+                status: r.get(5)?,
+                updated_at: r.get(6)?,
+                payload_json: r.get(7)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (tiid, ptid, pturn, item) =
+            row.with_context(|| format!("reading turn items for T3 thread {thread_id}"))?;
+        if names_other_provider(&tiid)
+            || ptid.as_deref().is_some_and(names_other_provider)
+            || pturn.as_deref().is_some_and(names_other_provider)
+        {
+            continue;
+        }
+        match antigravity_uuid_in_item(&tiid, pturn.as_deref()) {
+            Some(u) if u == native_uuid => out.push(item),
+            Some(_) => {}
+            None if exclusive => out.push(item),
+            None => {}
+        }
+    }
+    Ok(out)
 }
 
 pub fn open(path: &Path) -> Result<(Connection, &'static str)> {
@@ -534,6 +739,53 @@ mod tests {
             vec![Link::ClaudeAgent {
                 id: "af6bb09e".into()
             }]
+        );
+        assert_eq!(
+            links_in_id(
+                "provider-thread:provider:antigravity:native-thread:6c42bb94-2de1-46ea-9da3-35d317eb8592"
+            ),
+            vec![Link::Thread {
+                source: "antigravity".into(),
+                id: "6c42bb94-2de1-46ea-9da3-35d317eb8592".into()
+            }]
+        );
+        assert!(
+            links_in_id("provider-thread:provider:antigravity:native-thread:pending%3Arun%3Ax")
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn antigravity_subagent_turn_item_id_decodes_parent_and_child() {
+        assert_eq!(
+            extract_antigravity_transcript_link(
+                "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A89b23c15-2a05-4784-8f94-0f1796965e37%3Acall_7058121623730193212%3Atranscript%3A423f7d7e-1b14-43bd-8325-2f32c29c342b%3Astep%3A2%3Atool%3A1"
+            ),
+            Some((
+                Some("89b23c15-2a05-4784-8f94-0f1796965e37".into()),
+                "423f7d7e-1b14-43bd-8325-2f32c29c342b".into()
+            ))
+        );
+        assert_eq!(
+            extract_antigravity_transcript_link("turn-item:no-transcript-here"),
+            None
+        );
+        assert_eq!(
+            extract_antigravity_transcript_link("turn-item:x:transcript:../bad:step:1"),
+            None
+        );
+        // Non-antigravity provider or non-UUID child id must be rejected.
+        assert_eq!(
+            extract_antigravity_transcript_link(
+                "turn-item:provider:claudeAgent:native-item:transcript%3A423f7d7e-1b14-43bd-8325-2f32c29c342b"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_antigravity_transcript_link(
+                "turn-item:provider:antigravity:native-item:x%3Atranscript%3Anot-a-uuid"
+            ),
+            None
         );
     }
 

@@ -2,7 +2,7 @@
 //! them, runs the detectors and writes `sessions.jsonl`, `findings.jsonl` and
 //! `scan.json`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -15,12 +15,13 @@ use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::antigravity;
 use crate::billing;
 use crate::claude;
 use crate::codex;
 use crate::detect::{self, Finding, Thresholds, Trace};
 use crate::pricing::Pricing;
-use crate::session::{Session, Tokens};
+use crate::session::{Session, Spawn, Tokens};
 use crate::t3::{self, Link};
 use crate::util::{display_path, normalise_root, tilde, within};
 
@@ -60,6 +61,9 @@ pub struct ScanArgs {
     /// T3 Code state database [default: ~/.t3/userdata/statev2.sqlite]
     #[arg(long)]
     pub t3_db: Option<PathBuf>,
+    /// Antigravity provider directory [default: ~/.t3/userdata/providers/antigravity]
+    #[arg(long)]
+    pub antigravity_dir: Option<PathBuf>,
     /// API-routing log [default: ~/.local/state/claude-api/decisions.jsonl]
     #[arg(long)]
     pub billing_log: Option<PathBuf>,
@@ -123,6 +127,7 @@ struct AgentprofTable {
     codex_archive: Option<PathBuf>,
     codex_sessions: Option<PathBuf>,
     t3_db: Option<PathBuf>,
+    antigravity_dir: Option<PathBuf>,
     billing_log: Option<PathBuf>,
     pricing: Option<PathBuf>,
     archive_roots: Option<Vec<String>>,
@@ -163,6 +168,7 @@ struct Inputs {
     codex_archive: PathBuf,
     codex_sessions: PathBuf,
     t3_db: PathBuf,
+    antigravity_dir: PathBuf,
     billing_log: PathBuf,
     pricing: Option<PathBuf>,
     tz: TimeZone,
@@ -290,6 +296,11 @@ fn resolve(a: &ScanArgs) -> Result<Inputs> {
             .clone()
             .or(rel(ap.t3_db))
             .unwrap_or(h.join(".t3/userdata/statev2.sqlite")),
+        antigravity_dir: a
+            .antigravity_dir
+            .clone()
+            .or(rel(ap.antigravity_dir))
+            .unwrap_or(h.join(".t3/userdata/providers/antigravity")),
         billing_log: a
             .billing_log
             .clone()
@@ -390,9 +401,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     let mut sessions: Vec<Session> = Vec::new();
     let mut traces: HashMap<String, Trace> = HashMap::new();
 
-    // ---- T3 first: its links widen the Claude and Codex selections.
+    // ---- T3 first: its links widen the Claude, Codex and Antigravity selections.
     let mut t3_absent: Option<String> = None;
-    let t3data = if inp.t3_db.is_file() {
+    let (t3_conn, t3data) = if inp.t3_db.is_file() {
         let (conn, mode) = t3::open(&inp.t3_db)?;
         inputs.insert(
             "t3_db",
@@ -405,23 +416,126 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 tilde(root)
             ));
         }
-        d
+        (Some(conn), d)
     } else {
         inputs.insert(
             "t3_db",
             json!({"path": display_path(&inp.t3_db), "open": "absent"}),
         );
-        None
+        (None, None)
     };
     let mut claude_linked: HashSet<String> = HashSet::new();
     let mut codex_linked: HashSet<String> = HashSet::new();
+    struct AgSeed {
+        id: String,
+        role: String,
+        parent_id: Option<String>,
+        spawn: Option<Spawn>,
+        match_basis: String,
+        raw_cwd: Option<String>,
+        title: Option<String>,
+        /// `(t3_thread_id, exclusive)`: `exclusive` is true when that T3 thread
+        /// links to no other native session or provider.
+        fallback_thread: Option<(String, bool)>,
+        depth: u64,
+    }
+    let mut ag_seeds: BTreeMap<String, AgSeed> = BTreeMap::new();
     for t in t3data.iter().flat_map(|d| &d.threads) {
+        let native_link_count = t
+            .links
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l,
+                    Link::Thread { .. } | Link::ClaudeAgent { .. } | Link::AntigravityAgent { .. }
+                )
+            })
+            .count();
+        let exclusive = native_link_count <= 1
+            && t.session
+                .t3
+                .as_ref()
+                .is_none_or(|info| info.runs_by_provider.keys().all(|p| p == "antigravity"));
         for l in &t.links {
-            if let Link::Thread { source, id } = l {
-                match source.as_str() {
-                    "claude" => claude_linked.insert(id.clone()),
-                    _ => codex_linked.insert(id.clone()),
-                };
+            match l {
+                Link::Thread { source, id } => match source.as_str() {
+                    "claude" => {
+                        claude_linked.insert(id.clone());
+                    }
+                    "codex" => {
+                        codex_linked.insert(id.clone());
+                    }
+                    "antigravity" => {
+                        let fallback = t.has_turn_items.then(|| (t.session.id.clone(), exclusive));
+                        ag_seeds
+                            .entry(id.clone())
+                            .and_modify(|e| {
+                                // Prefer a main seed over a subagent seed for the same id.
+                                if e.role == "subagent" {
+                                    e.role = "main".into();
+                                    e.parent_id = None;
+                                    e.spawn = None;
+                                    e.depth = 0;
+                                }
+                                if e.fallback_thread.is_none() {
+                                    e.fallback_thread = fallback.clone();
+                                }
+                                if e.raw_cwd.is_none() {
+                                    e.raw_cwd = t.raw_cwd.clone();
+                                }
+                                if e.title.is_none() {
+                                    e.title = t.session.title.clone();
+                                }
+                            })
+                            .or_insert_with(|| AgSeed {
+                                id: id.clone(),
+                                role: "main".into(),
+                                parent_id: None,
+                                spawn: None,
+                                match_basis: "t3-link".into(),
+                                raw_cwd: t.raw_cwd.clone(),
+                                title: t.session.title.clone(),
+                                fallback_thread: fallback,
+                                depth: 0,
+                            });
+                    }
+                    _ => {}
+                },
+                Link::AntigravityAgent { id, parent_id } => {
+                    let fallback = t.has_turn_items.then(|| (t.session.id.clone(), exclusive));
+                    ag_seeds
+                        .entry(id.clone())
+                        .and_modify(|e| {
+                            if e.parent_id.is_none() && e.role == "subagent" {
+                                e.parent_id = parent_id.clone();
+                            }
+                            if e.fallback_thread.is_none() {
+                                e.fallback_thread = fallback.clone();
+                            }
+                            if e.raw_cwd.is_none() {
+                                e.raw_cwd = t.raw_cwd.clone();
+                            }
+                            if e.title.is_none() {
+                                e.title = t.session.title.clone();
+                            }
+                        })
+                        .or_insert_with(|| AgSeed {
+                            id: id.clone(),
+                            role: "subagent".into(),
+                            parent_id: parent_id.clone(),
+                            spawn: Some(Spawn {
+                                mechanism: "antigravity-subagent".into(),
+                                agent_type: None,
+                                depth: Some(1),
+                            }),
+                            match_basis: "t3-link".into(),
+                            raw_cwd: t.raw_cwd.clone(),
+                            title: t.session.title.clone(),
+                            fallback_thread: fallback,
+                            depth: 1,
+                        });
+                }
+                Link::Turn { .. } | Link::ClaudeAgent { .. } => {}
             }
         }
     }
@@ -863,6 +977,178 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     );
     coverage.insert("codex".into(), codex_cov);
 
+    // ---- Antigravity.
+    let ag_dir_present = inp.antigravity_dir.is_dir();
+    inputs.insert(
+        "antigravity_dir",
+        json!({"path": display_path(&inp.antigravity_dir), "present": ag_dir_present}),
+    );
+    let ag_index = if ag_dir_present {
+        antigravity::Index::build(&inp.antigravity_dir)
+    } else {
+        antigravity::Index::default()
+    };
+    let mut ag_stats = antigravity::Stats::default();
+    let mut ag_cov = json!({"present": false});
+    if ag_dir_present || !ag_seeds.is_empty() {
+        let ag_cx = antigravity::Ctx {
+            pricing: &pricing,
+            tz: &inp.tz,
+            include_titles: a.include_titles,
+            large_output_chars: th.large_output_chars,
+            context_ratio: th.context_ratio,
+            archive: &inp.archive,
+        };
+        // Process main seeds first (BFS through `invoke_subagent` children),
+        // holding T3-seeded subagents in `pending_subs` so any child discovered
+        // from its parent transcript is always parsed after its parent and gets
+        // accurate `agent_type` and nested `depth`. Remaining T3-seeded subagents
+        // (whose parent rotated) are then drained in parent-before-child order.
+        let mut queue: VecDeque<AgSeed> = VecDeque::new();
+        let mut pending_subs: BTreeMap<String, AgSeed> = BTreeMap::new();
+        let mut emitted: HashSet<String> = HashSet::new();
+        for (id, seed) in ag_seeds {
+            if seed.role == "main" {
+                queue.push_back(seed);
+            } else {
+                pending_subs.insert(id, seed);
+            }
+        }
+        let (mut main, mut sub) = (0u64, 0u64);
+        let mut by_basis = BTreeMap::<String, u64>::new();
+        let mut status = BTreeMap::<String, u64>::new();
+
+        loop {
+            if queue.is_empty() {
+                // Pick the next remaining T3-seeded subagent whose parent is not
+                // also still waiting in `pending_subs` (or the first in order on a cycle).
+                let next_id = pending_subs
+                    .iter()
+                    .find(|(_, s)| {
+                        s.parent_id
+                            .as_deref()
+                            .is_none_or(|p| !pending_subs.contains_key(p))
+                    })
+                    .or_else(|| pending_subs.iter().next())
+                    .map(|(k, _)| k.clone());
+                let Some(id) = next_id else { break };
+                if let Some(seed) = pending_subs.remove(&id) {
+                    queue.push_back(seed);
+                }
+            }
+            let Some(seed) = queue.pop_front() else {
+                break;
+            };
+            if !emitted.insert(seed.id.clone()) {
+                continue;
+            }
+            let meta = antigravity::Meta {
+                raw_cwd: seed.raw_cwd.clone(),
+                role: seed.role.clone(),
+                parent_id: seed.parent_id.clone(),
+                spawn: seed.spawn.clone(),
+                match_basis: seed.match_basis.clone(),
+                title: seed.title.clone(),
+            };
+
+            let mut parsed: Option<antigravity::Parsed> = None;
+            if let Some(path) = ag_index.transcripts.get(&seed.id) {
+                match std::fs::read(path) {
+                    Ok(bytes) => {
+                        let (text, bad_utf8) = claude::utf8_lines(bytes);
+                        ag_stats.invalid_utf8_lines += bad_utf8;
+                        parsed = Some(antigravity::parse_transcript(
+                            &seed.id,
+                            path,
+                            &text,
+                            meta.clone(),
+                            &ag_cx,
+                            &mut ag_stats,
+                        ));
+                    }
+                    Err(_) => {
+                        ag_stats.unreadable_files += 1;
+                    }
+                }
+            }
+            if parsed.is_none()
+                && let Some((t3_tid, exclusive)) = &seed.fallback_thread
+                && let Some(conn) = &t3_conn
+            {
+                let items = t3::load_turn_items(conn, t3_tid, &seed.id, *exclusive)?;
+                if !items.is_empty() {
+                    parsed = Some(antigravity::parse_turn_items(
+                        &seed.id, t3_tid, &inp.t3_db, &items, meta, &ag_cx,
+                    ));
+                }
+            }
+            let Some(p) = parsed else { continue };
+            for child in p.children {
+                if emitted.contains(&child.conversation_id) {
+                    continue;
+                }
+                let child_depth = seed.depth + 1;
+                if let Some(mut existing) = pending_subs.remove(&child.conversation_id) {
+                    existing.parent_id = Some(seed.id.clone());
+                    existing.depth = child_depth;
+                    existing.spawn = Some(Spawn {
+                        mechanism: "antigravity-subagent".into(),
+                        agent_type: child
+                            .agent_type
+                            .or_else(|| existing.spawn.as_ref().and_then(|s| s.agent_type.clone())),
+                        depth: Some(child_depth),
+                    });
+                    if existing.raw_cwd.is_none() {
+                        existing.raw_cwd = seed.raw_cwd.clone();
+                    }
+                    queue.push_back(existing);
+                } else {
+                    queue.push_back(AgSeed {
+                        id: child.conversation_id,
+                        role: "subagent".into(),
+                        parent_id: Some(seed.id.clone()),
+                        spawn: Some(Spawn {
+                            mechanism: "antigravity-subagent".into(),
+                            agent_type: child.agent_type,
+                            depth: Some(child_depth),
+                        }),
+                        match_basis: "parent".into(),
+                        raw_cwd: seed.raw_cwd.clone(),
+                        title: None,
+                        fallback_thread: None,
+                        depth: child_depth,
+                    });
+                }
+            }
+            if p.session.role == "main" {
+                main += 1;
+            } else {
+                sub += 1;
+            }
+            *by_basis.entry(p.session.match_basis.clone()).or_default() += 1;
+            if let Some(tr) = &p.session.transcript {
+                *status.entry(tr.status.clone()).or_default() += 1;
+            }
+            traces.insert(p.session.key(), p.trace);
+            sessions.push(p.session);
+        }
+        ag_cov = json!({
+            "present": true,
+            "transcript_files_indexed": ag_index.transcripts.len(),
+            "unreadable_dirs": ag_index.unreadable_dirs,
+            "main_sessions": main,
+            "subagent_sessions": sub,
+            "by_match_basis": by_basis,
+            "transcripts": status,
+            "lines": ag_stats.lines,
+            "bad_lines": ag_stats.bad_lines,
+            "invalid_utf8_lines": ag_stats.invalid_utf8_lines,
+            "unreadable_files": ag_stats.unreadable_files,
+        });
+    }
+    drop(t3_conn);
+    coverage.insert("antigravity".into(), ag_cov);
+
     // ---- Link T3 threads to native sessions.
     let mut t3_cov = match &t3_absent {
         Some(reason) => json!({"present": false, "reason": reason}),
@@ -923,9 +1209,19 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                             unresolved.insert(format!("claude:agent-{id}"));
                         }
                     },
+                    Link::AntigravityAgent { id, .. } => {
+                        match index.get(&format!("antigravity:{id}")) {
+                            Some(i) => {
+                                agent_hits.insert(*i);
+                            }
+                            None => {
+                                unresolved.insert(format!("antigravity:{id}"));
+                            }
+                        }
+                    }
                 }
             }
-            let (hits, basis) = if !thread_hits.is_empty() {
+            let (hits, mut basis) = if !thread_hits.is_empty() {
                 (thread_hits, "thread-ref")
             } else if !agent_hits.is_empty() {
                 (agent_hits, "agent-ref")
@@ -934,6 +1230,17 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             } else {
                 (BTreeSet::new(), "none")
             };
+            if !hits.is_empty()
+                && hits.iter().all(|&i| {
+                    sessions[i].source == "antigravity"
+                        && sessions[i]
+                            .transcript
+                            .as_ref()
+                            .is_some_and(|tr| tr.status == "turn-items")
+                })
+            {
+                basis = "turn-items";
+            }
             let info = t.session.t3.as_mut().expect("t3 sets info");
             for (provider, st) in &info.runs_by_provider {
                 for (status, n) in st {
@@ -1123,6 +1430,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             .entry(match s.source.as_str() {
                 "claude" => "claude",
                 "codex" => "codex",
+                "antigravity" => "antigravity",
                 _ => "t3",
             })
             .or_default()
@@ -1135,14 +1443,19 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     let mut union = BTreeMap::new();
     let mut all = Vec::new();
     let mut native = Vec::new();
+    let mut claude_codex = Vec::new();
     for (src, iv) in intervals {
         if src != "t3" {
             native.extend(iv.iter().copied());
+        }
+        if matches!(src, "claude" | "codex") {
+            claude_codex.extend(iv.iter().copied());
         }
         all.extend(iv.iter().copied());
         union.insert(src, union_ms(iv));
     }
     let union_native = union_ms(native);
+    let union_claude_codex = union_ms(claude_codex);
     let mut active_unknown = BTreeMap::<&str, u64>::new();
     for s in sessions.iter().filter(|s| s.active_ms.is_none()) {
         *active_unknown.entry(s.source.as_str()).or_default() += 1;
@@ -1213,9 +1526,10 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         "cross_checks": checks,
         "active_union_ms": {
             "by_source": union,
-            "claude_and_codex": union_native,
+            "claude_and_codex": union_claude_codex,
+            "native_sources": union_native,
             "all_sources": union_all,
-            "basis": "union of the sessions' turn intervals (claude, codex) or run intervals (t3), so concurrent sessions are not double counted",
+            "basis": "union of the sessions' turn intervals (claude, codex, antigravity) or run intervals (t3), so concurrent sessions are not double counted",
             "sessions_with_unknown_active_time": active_unknown,
         },
         "cost": {

@@ -1,6 +1,6 @@
 # agentprof
 
-A profiler for coding-agent sessions. It reads the local records of Claude Code, Codex and the T3 Code orchestrator for one project. From them it measures time, tokens and API-equivalent cost, and it flags wasteful or risky patterns.
+A profiler for coding-agent sessions. It reads the local records of Claude Code, Codex, Antigravity and the T3 Code orchestrator for one project. From them it measures time, tokens and API-equivalent cost, and it flags wasteful or risky patterns.
 
 Design rules:
 
@@ -65,6 +65,7 @@ Flags:
 | `--codex-archive` | `~/.codex/archived_sessions` |
 | `--codex-sessions` | `~/.codex/sessions`. Searched, with the archive, for the earlier rollout segments of resumed threads. |
 | `--t3-db` | `~/.t3/userdata/statev2.sqlite` |
+| `--antigravity-dir` | `~/.t3/userdata/providers/antigravity`. Searched for `<hash>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`. |
 | `--billing-log` | `~/.local/state/claude-api/decisions.jsonl` |
 | `--pricing` | The built-in `pricing.toml`. |
 | `--archive-root DIR` | `[agentprof] archive_roots`, else the directory of `[lab.archive] start`. Repeat the flag for several roots. See [Archive lookups](#archive-lookups). |
@@ -123,7 +124,7 @@ timezone = "Asia/Tokyo"
 out = "profile"            # relative paths resolve against this file's directory
 t3_project = "0b4c..."
 archive_roots = ["docs/research"]   # see Archive lookups
-# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, billing_log, pricing
+# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, antigravity_dir, billing_log, pricing
 ```
 
 Flags override the file. Unknown keys in `[agentprof]` are an error. Of the other tools' tables, agentprof reads one key: `[lab.archive] start`, the default for the archive root.
@@ -136,7 +137,7 @@ A session is in scope when one of these holds. `match_basis` records the first t
 |---|---|
 | `cwd` | The recorded working directory is the project root or below it. For Claude, a transcript must contain `"cwd":"<root>` followed by `"` or `/`. For Codex, `threads.cwd` must be within the root. |
 | `t3-link` | A thread of the T3 project links to the session. |
-| `parent` | Its parent session is in scope. This covers Claude subagent files and Codex spawned threads. |
+| `parent` | Its parent session is in scope. This covers Claude subagent files, Codex spawned threads and Antigravity `invoke_subagent` child conversations. |
 | `t3-project` | T3 threads, which are selected by project id. |
 
 ## `rf.session/1`
@@ -146,10 +147,10 @@ One JSON object per line. The fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `schema` | string | `"rf.session/1"` |
-| `source` | string | `claude`, `codex` or `t3` |
-| `id` | string | Claude session id; a subagent is `<parent>/agent-<id>`. Codex thread id. T3 thread id. `source:id` is unique. |
+| `source` | string | `claude`, `codex`, `antigravity` or `t3` |
+| `id` | string | Claude session id; a subagent is `<parent>/agent-<id>`. Codex thread id. Antigravity conversation UUID. T3 thread id. `source:id` is unique. |
 | `role` | string | `main` or `subagent` |
-| `spawn` | object or null | `mechanism`: `claude-task`, `codex-spawn`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
+| `spawn` | object or null | `mechanism`: `claude-task`, `codex-spawn`, `antigravity-subagent`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
 | `parent_id` | string or null | Parent session in the same source. |
 | `t3_thread_id`, `t3_link` | string or null | The T3 thread that links to this native session, and the link basis. |
 | `match_basis` | string | See [Selection](#selection). |
@@ -181,7 +182,7 @@ One JSON object per line. The fields:
 | `cost` | object | `usd` (null if any request is unpriced), `priced_usd`, `unpriced_requests`, `unpriced_models`, `server_tool_usd`, `basis` |
 | `billing` | object | `mode`: `subscription`, `api`, `passthrough` (Claude: the router left the run's settings alone) or `unknown`. Also `basis` and `plan_type`. |
 | `claude_code_cost_usd` | number or null | Claude Code's own cost counter. Reported, never used. |
-| `transcript` | object or null | `path` (Codex: the newest segment), `status` (`present`, `zstd`, `missing`; Codex also `damaged` or `incomplete`, when the recorded newest segment is missing but earlier ones exist), `lines`, `bad_lines`, `inherited_lines`; `segments` (Codex: every segment file read, oldest first, when there are several or the recorded newest one is missing) and `error` (the read error of a damaged transcript). |
+| `transcript` | object or null | `path` (Codex: the newest segment), `status` (`present`, `zstd`, `missing`; Antigravity also `turn-items` when `transcript.jsonl` rotated and activity was reconstructed from T3 `orchestration_v2_projection_turn_items`; Codex also `damaged` or `incomplete`, when the recorded newest segment is missing but earlier ones exist), `lines`, `bad_lines`, `inherited_lines`; `segments` (Codex: every segment file read, oldest first, when there are several or the recorded newest one is missing) and `error` (the read error of a damaged transcript). |
 | `t3` | object or null | T3 threads only. `project_id`, `provider`, `runs_by_status`, `runs_by_model`, `runs_by_effort`, `runs_by_provider` (the run's own provider, then status), `archived`, `deleted`, `linked` (`<source>:<id>`), `link_basis`, `unresolved_links`. |
 | `notes` | array of string | Caveats specific to this session, such as an assumed service tier. |
 
@@ -230,9 +231,10 @@ Lab reads these as lesson metrics: `agentprof:session.archive.searches`, `agentp
 - **Active time** is model-working time:
   - **Claude:** over turns, the time from the prompt to the turn's last assistant record, tool result or interruption. Meta lines (hook output) and system records (local commands, hooks, compaction) do not extend a turn.
   - **Codex:** the sum of `duration_ms` from `task_complete` and `turn_aborted`. A turn without an end event counts up to its last record.
+  - **Antigravity:** over turns, the time from `USER_INPUT` (or the initial `SYSTEM_MESSAGE` / `PLANNER_RESPONSE` for subagents) to the turn's last `PLANNER_RESPONSE`, `GENERIC` tool result or `CHECKPOINT`. When `transcript.jsonl` rotated, reconstructed from `orchestration_v2_projection_turn_items` timestamps.
   - **T3:** the sum over runs of `completedAt − startedAt`.
 - Active time and turns are null, not 0, when the record has no turn events or no timed turn. The unions in `scan.json` leave those sessions out and count them under `sessions_with_unknown_active_time`.
-- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source, Claude plus Codex, and all sources.
+- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source (`by_source`), Claude plus Codex (`claude_and_codex`), all native sources (`native_sources`), and all sources (`all_sources`).
 
 ### Cost
 
@@ -257,9 +259,10 @@ When Codex records no tier, standard is assumed and a note says so.
 
 Each T3 thread is linked to the native sessions it drove. The link bases, from strongest to weakest:
 
-1. `thread-ref`: the provider thread reference.
-2. `agent-ref`: the provider-native Claude subagent id. It comes from the thread id, or from the `forkedFrom` node of a `thread:subagent:<hash>` child thread (`node:provider:claudeAgent:native-item:task%3A<agent id>`).
+1. `thread-ref`: the provider thread reference (including Antigravity `nativeThreadRef.nativeId`).
+2. `agent-ref`: the provider-native subagent id. For Claude it comes from the thread id or the `forkedFrom` node of a `thread:subagent:<hash>` child thread (`node:provider:claudeAgent:native-item:task%3A<agent id>`). For Antigravity it comes from `:transcript:<uuid>` in the subagent thread's `orchestration_v2_projection_turn_items` (and parent transcripts' `invoke_subagent` `conversationId`s).
 3. `turn-ref`: provider turn ids matched against Codex turn ids or Claude message uuids.
+4. `turn-items`: an Antigravity thread whose `transcript.jsonl` was rotated off disk, reconstructed from T3 `orchestration_v2_projection_turn_items` (tools, commands, reads, archive lookups, compactions, errors and timing; token counts remain unknown).
 
 T3 threads carry no tokens, so linking never adds tokens. `coverage.t3` reports linked and unlinked threads, and native sessions with and without a T3 thread.
 

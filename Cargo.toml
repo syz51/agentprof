@@ -1,10 +1,10 @@
 [package]
 name = "agentprof"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
-description = "Profile coding-agent sessions (Claude Code, Codex, T3 Code): time, tokens, cost and wasteful patterns"
+description = "Profile coding-agent sessions (Claude Code, Codex, Antigravity, T3 Code): time, tokens, cost and wasteful patterns"
 readme = "README.md"
 publish = false
 

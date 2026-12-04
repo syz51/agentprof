@@ -1,5 +1,6 @@
-//! agentprof: profile coding-agent sessions (Claude Code, Codex, T3 Code).
+//! agentprof: profile coding-agent sessions (Claude Code, Codex, Antigravity, T3 Code).
 
+mod antigravity;
 mod archive;
 mod billing;
 mod claude;

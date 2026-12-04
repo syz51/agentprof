@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use crate::detect::Trace;
 use crate::pricing::{Pricing, RequestCost};
 use crate::session::{Acc, Reads, Session, Spawn, Tokens, ToolStat, Transcript};
-use crate::util::{day, display_path, host_of, parse_ts, tilde};
+use crate::util::{day, display_path, host_of, parse_ts, shell_read, tilde};
 
 #[derive(Debug, Clone)]
 pub enum Kind {
@@ -415,35 +415,6 @@ fn read_range(input: Option<&Value>) -> String {
             p.unwrap_or_default()
         ),
     }
-}
-
-/// The file and range a Bash command reads, keyed like a `Read` of the same
-/// lines: one simple `cat`, `nl` or `sed -n` command (see
-/// `util::read_command`) with one file operand, resolved against `cwd`.
-/// The command may follow exactly one `cd DIR &&`, with DIR literal and
-/// resolved against `cwd`; the file is then resolved against DIR.
-fn shell_read(cmd: &str, cwd: Option<&str>) -> Option<(String, String)> {
-    let (dir, cmd) = match cmd.split_once("&&") {
-        Some((cd, read)) => {
-            let cd = crate::util::simple_command_words(cd)?;
-            let [prog, dir] = cd.as_slice() else {
-                return None;
-            };
-            if prog != "cd" || dir.starts_with('-') {
-                return None;
-            }
-            (Some(crate::util::resolve_path(cwd, dir)?), read)
-        }
-        None => (cwd.map(str::to_string), cmd),
-    };
-    let cwd = dir.as_deref();
-    let words = crate::util::simple_command_words(cmd)?;
-    let words: Vec<&str> = words.iter().map(String::as_str).collect();
-    let (range, files) = crate::util::read_command(&words)?;
-    let [file] = files.as_slice() else {
-        return None;
-    };
-    Some((crate::util::resolve_path(cwd, file)?, range))
 }
 
 fn is_poll_tool(name: &str) -> bool {

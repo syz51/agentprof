@@ -118,6 +118,8 @@ pub struct CmdStat {
 pub struct Trace {
     /// Transcript path for evidence, home shown as `~`.
     pub evidence: String,
+    /// Optional locator prefix (default `"line "`), e.g. for SQLite turn items.
+    pub locator_prefix: Option<String>,
     /// For a transcript read from several files: (lines before the file,
     /// path) in read order, so evidence names the file holding a line.
     pub segments: Vec<(u64, String)>,
@@ -223,9 +225,10 @@ fn ev(trace: &Trace, line: u64) -> Vec<Evidence> {
     if trace.evidence.is_empty() {
         return Vec::new();
     }
+    let prefix = trace.locator_prefix.as_deref().unwrap_or("line ");
     vec![Evidence {
         path: trace.evidence.clone(),
-        locator: format!("line {line}"),
+        locator: format!("{prefix}{line}"),
     }]
 }
 
@@ -734,7 +737,7 @@ pub fn per_session(s: &Session, t: &Trace, cx: &Ctx) -> Vec<Finding> {
                 "info",
                 &subject,
                 format!(
-                    "the T3 thread could not be linked to a native Claude or Codex session: {why}"
+                    "the T3 thread could not be linked to a native Claude, Codex or Antigravity session: {why}"
                 ),
                 Vec::new(),
                 json!({"runs": runs, "cause": cause, "unresolved_links": t3.unresolved_links}),

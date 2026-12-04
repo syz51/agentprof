@@ -301,6 +301,35 @@ pub fn resolve_path(cwd: Option<&str>, path: &str) -> Option<String> {
     Some(out.to_string_lossy().into_owned())
 }
 
+/// The file and range a shell command reads, keyed like a `Read` of the same
+/// lines: one simple `cat`, `nl` or `sed -n` command (see [`read_command`])
+/// with one file operand, resolved against `cwd`. The command may follow
+/// exactly one `cd DIR &&`, with DIR literal and resolved against `cwd`; the
+/// file is then resolved against DIR.
+pub fn shell_read(cmd: &str, cwd: Option<&str>) -> Option<(String, String)> {
+    let (dir, cmd) = match cmd.split_once("&&") {
+        Some((cd, read)) => {
+            let cd = simple_command_words(cd)?;
+            let [prog, dir] = cd.as_slice() else {
+                return None;
+            };
+            if prog != "cd" || dir.starts_with('-') {
+                return None;
+            }
+            (Some(resolve_path(cwd, dir)?), read)
+        }
+        None => (cwd.map(str::to_string), cmd),
+    };
+    let cwd = dir.as_deref();
+    let words = simple_command_words(cmd)?;
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (range, files) = read_command(&words)?;
+    let [file] = files.as_slice() else {
+        return None;
+    };
+    Some((resolve_path(cwd, file)?, range))
+}
+
 /// True when a shell command sleeps or waits for something to change.
 pub fn is_sleep_command(cmd: &str) -> bool {
     cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(')
