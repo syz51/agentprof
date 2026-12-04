@@ -653,9 +653,14 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
         }
         *aborts.entry(s.source.clone()).or_default() += s.aborts;
     }
+    let refused_label = if has_ag {
+        "Claude, Antigravity"
+    } else {
+        "Claude"
+    };
     let _ = writeln!(
         o,
-        "- Requests refused at a usage limit (Claude): {}",
+        "- Requests refused at a usage limit ({refused_label}): {}",
         num(refused)
     );
     let _ = writeln!(

@@ -1390,12 +1390,14 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
     };
 
     let u_main = "11111111-1111-1111-1111-111111111111";
-    let u_child = "22222222-2222-2222-2222-222222222222";
+    let u_child = "ffffffff-2222-2222-2222-222222222222";
     let u_orphan = "33333333-3333-3333-3333-333333333333";
-    let u_grand = "44444444-4444-4444-4444-444444444444";
+    // Sorts lexicographically BEFORE u_child to verify parent-before-child ordering.
+    let u_grand = "00000000-4444-4444-4444-444444444444";
     let u_rot = "55555555-5555-5555-5555-555555555555";
     let u_sub_rot = "66666666-6666-6666-6666-666666666666";
     let u_gone = "77777777-7777-7777-7777-777777777777";
+    let u_multi_rot = "88888888-8888-8888-8888-888888888888";
 
     // Main transcript with tokens, checkpoint, archive lookup, error, and two child subagents.
     let main_tr = [
@@ -1507,7 +1509,8 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
     ins_pt("T-ag-live", u_main);
     ins_run("T-ag-live", "2026-11-30T09:00:00Z", "2026-11-30T09:00:15Z");
 
-    // 2. Live subagent mirror thread (linked via :transcript:<u_child> in turn_items).
+    // 2. Live subagent mirror thread (linked via :transcript:<u_child> in turn_items),
+    //    plus a T3 mirror for grandchild u_grand whose UUID sorts before u_child.
     ins_thread(
         "thread:subagent:agsub1",
         r#"{"lineage":{"parentThreadId":"T-ag-live","relationshipToParent":"subagent"},"creationSource":"provider"}"#,
@@ -1523,6 +1526,43 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
         "2026-11-30T09:00:07Z",
         r#"{"startedAt":"2026-11-30T09:00:06Z","completedAt":"2026-11-30T09:00:07Z","toolName":"Read","input":{"Path":"/work/proj/README.md"},"output":"ok"}"#,
     );
+    ins_thread(
+        "thread:subagent:aggrand",
+        r#"{"lineage":{"parentThreadId":"thread:subagent:agsub1","relationshipToParent":"subagent"},"creationSource":"provider"}"#,
+    );
+    ins_ti(
+        &format!(
+            "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A{u_child}%3Acall_9%3Atranscript%3A{u_grand}%3Astep%3A1%3Atool%3A0"
+        ),
+        "thread:subagent:aggrand",
+        1,
+        "dynamic_tool",
+        "completed",
+        "2026-11-30T09:00:09Z",
+        r#"{"startedAt":"2026-11-30T09:00:08Z","completedAt":"2026-11-30T09:00:09Z","toolName":"Read","input":{"Path":"/work/proj/README.md"},"output":"ok"}"#,
+    );
+
+    // Multi-session T3 thread: one live session (u_main) + one rotated session (u_multi_rot).
+    // The rotated session's fallback must load only items scoped to u_multi_rot, never u_main's.
+    ins_pt("T-ag-live", u_multi_rot);
+    c.execute(
+        "insert into orchestration_v2_projection_turn_items values (?1, 'T-ag-live', null, null, null, ?2, null, 1, 'command_execution', 'completed', '2026-11-30T09:00:03Z', ?3)",
+        params![
+            format!("turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A{u_main}%3Atool%3Ac1"),
+            format!("provider-turn:provider:antigravity:native-turn:provider-instance%3Aantigravity%3A{u_main}%3Aturn%3A1"),
+            r#"{"startedAt":"2026-11-30T09:00:02Z","completedAt":"2026-11-30T09:00:03Z","input":"echo live","output":"Command exited with code 0.\nlive"}"#,
+        ],
+    )
+    .unwrap();
+    c.execute(
+        "insert into orchestration_v2_projection_turn_items values (?1, 'T-ag-live', null, null, null, ?2, null, 2, 'command_execution', 'completed', '2026-11-29T09:00:03Z', ?3)",
+        params![
+            format!("turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A{u_multi_rot}%3Atool%3Ac2"),
+            format!("provider-turn:provider:antigravity:native-turn:provider-instance%3Aantigravity%3A{u_multi_rot}%3Aturn%3A1"),
+            r#"{"startedAt":"2026-11-29T09:00:02Z","completedAt":"2026-11-29T09:00:03Z","input":"echo rotated","output":"Command exited with code 0.\nrotated"}"#,
+        ],
+    )
+    .unwrap();
 
     // 3. Rotated main thread (no transcript.jsonl on disk; reconstructed from turn_items).
     ins_thread("T-ag-rot", "{}");
@@ -1663,10 +1703,17 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
     assert_eq!(s_orphan["spawn"]["depth"], 1);
 
     let s_grand = session(&rows, &format!("antigravity:{u_grand}"));
-    assert_eq!(s_grand["match_basis"], "parent");
+    // T3-seeded grandchild whose UUID sorts before its parent still gets depth 2 and agent_type.
+    assert_eq!(s_grand["match_basis"], "t3-link");
     assert_eq!(s_grand["role"], "subagent");
     assert_eq!(s_grand["parent_id"], u_child);
+    assert_eq!(s_grand["spawn"]["agent_type"], "self");
     assert_eq!(s_grand["spawn"]["depth"], 2);
+
+    // Multi-session rotated fallback counts only its own scoped turn item (1 command, not 2).
+    let s_multi_rot = session(&rows, &format!("antigravity:{u_multi_rot}"));
+    assert_eq!(s_multi_rot["transcript"]["status"], "turn-items");
+    assert_eq!(s_multi_rot["tools"]["run_command"]["calls"], 1);
 
     // Rotated main and subagent sessions reconstructed from turn_items.
     let s_rot = session(&rows, &format!("antigravity:{u_rot}"));
@@ -1691,11 +1738,18 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
     assert_eq!(t_live["t3"]["link_basis"], "thread-ref");
     assert_eq!(
         t_live["t3"]["linked"],
-        json!([format!("antigravity:{u_main}")])
+        json!([
+            format!("antigravity:{u_main}"),
+            format!("antigravity:{u_multi_rot}")
+        ])
     );
     assert_eq!(t_live["t3"]["runs_by_effort"]["high"], 1);
     assert_eq!(
         session(&rows, "t3:thread:subagent:agsub1")["t3"]["link_basis"],
+        "agent-ref"
+    );
+    assert_eq!(
+        session(&rows, "t3:thread:subagent:aggrand")["t3"]["link_basis"],
         "agent-ref"
     );
     assert_eq!(
@@ -1727,16 +1781,19 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
             .starts_with("thread:T-ag-rot ordinal ")
     );
 
-    // Coverage in scan.json.
+    // Coverage and active_union_ms in scan.json.
     let sj = scan_json(&out);
-    assert_eq!(sj["coverage"]["t3"]["threads"], 5);
-    assert_eq!(sj["coverage"]["t3"]["threads_linked"], 4);
+    assert_eq!(sj["coverage"]["t3"]["threads"], 6);
+    assert_eq!(sj["coverage"]["t3"]["threads_linked"], 5);
     assert_eq!(sj["coverage"]["antigravity"]["present"], true);
     assert_eq!(sj["coverage"]["antigravity"]["transcripts"]["present"], 4);
     assert_eq!(
         sj["coverage"]["antigravity"]["transcripts"]["turn-items"],
-        2
+        3
     );
+    // Antigravity-only scan must keep claude_and_codex at 0 while populating native_sources.
+    assert_eq!(sj["active_union_ms"]["claude_and_codex"], 0);
+    assert!(sj["active_union_ms"]["native_sources"].as_i64().unwrap() > 0);
 
     // Report renders cleanly and obeys privacy rules.
     let md = report(&out);

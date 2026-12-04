@@ -492,8 +492,8 @@ pub fn parse_transcript(
                 }
             }
             "PLANNER_RESPONSE" => {
-                if ts.is_some() {
-                    last_ts = ts;
+                if let Some(t) = ts {
+                    last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
                 if turn_start.is_none()
                     && let Some(t) = ts
@@ -612,8 +612,8 @@ pub fn parse_transcript(
                 }
             }
             "GENERIC" => {
-                if ts.is_some() {
-                    last_ts = ts;
+                if let Some(t) = ts {
+                    last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
                 if status == "CANCELED" {
                     s.aborts += 1;
@@ -625,10 +625,9 @@ pub fn parse_transcript(
                     last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
                 let p = pending.pop_front();
-                // Extract child conversationId from invoke_subagent results (and
-                // defensively if a GENERIC body announces a created subagent).
-                let is_invoke = p.as_ref().is_some_and(|pc| pc.name == "invoke_subagent");
-                if (is_invoke || body.contains("Created the following subagent:"))
+                // Extract child conversationId only from `invoke_subagent` results
+                // so unrelated read_file / run_command outputs cannot inject bogus children.
+                if p.as_ref().is_some_and(|pc| pc.name == "invoke_subagent")
                     && let Some(cid) = extract_subagent_conversation_id(body)
                     && !children.iter().any(|c| c.conversation_id == cid)
                 {
@@ -700,8 +699,8 @@ pub fn parse_transcript(
             "CHECKPOINT" => {
                 s.compactions.count += 1;
                 s.compactions.unknown += 1;
-                if ts.is_some() {
-                    last_ts = ts;
+                if let Some(t) = ts {
+                    last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
                 if r.input_tokens.is_some()
                     || r.cache_read_tokens.is_some()
@@ -975,19 +974,16 @@ pub fn parse_turn_items(
                 let cmd = p.input.as_ref().and_then(|v| v.as_str());
                 let (chars, out_str) = value_text_len(p.output.as_ref());
                 let mut query = false;
-                let mut is_read = false;
                 if let Some(cmd) = cmd {
                     tr.command(cmd, ord);
                     query = arch.shell(cmd, cwd);
                     if let Some((path, range)) = shell_read(cmd, cwd) {
                         tr.read(&path, &range, ord);
                         arch.read(&path);
-                        is_read = true;
                         reads.calls += 1;
                         reads.result_chars += chars;
                     }
                 }
-                let _ = is_read;
                 let exit_code = out_str.and_then(command_exit_code);
                 let no_hit = query && exit_code == Some(1);
                 if no_hit {
@@ -1026,17 +1022,31 @@ pub fn parse_turn_items(
                 let name = p.tool_name.unwrap_or_else(|| "dynamic_tool".into());
                 let args = p.input.as_ref().and_then(|v| v.as_object());
                 let (chars, _) = value_text_len(p.output.as_ref());
-                if matches!(name.as_str(), "Read" | "read_file" | "view_file") {
-                    if let Some(path) = arg_str(args, &["Path", "path", "file_path"]) {
-                        tr.read(&path, &read_range(args), ord);
-                        if let Some(abs) = resolve_path(cwd, &path) {
-                            arch.read(&abs);
+                match name.as_str() {
+                    "Read" | "read_file" | "view_file" => {
+                        if let Some(path) =
+                            arg_str(args, &["Path", "AbsolutePath", "path", "file_path"])
+                        {
+                            tr.read(&path, &read_range(args), ord);
+                            if let Some(abs) = resolve_path(cwd, &path) {
+                                arch.read(&abs);
+                            }
+                        }
+                        reads.calls += 1;
+                        reads.result_chars += chars;
+                    }
+                    "grep_search" => {
+                        let sp = arg_str(args, &["SearchPath", "path"]);
+                        arch.grep_tool(sp.as_deref(), cwd);
+                    }
+                    "call_mcp_tool" => {
+                        if let Some(tn) = arg_str(args, &["ToolName", "tool_name"]) {
+                            arch.tool(&tn);
                         }
                     }
-                    reads.calls += 1;
-                    reads.result_chars += chars;
-                } else {
-                    arch.tool(&name);
+                    _ => {
+                        arch.tool(&name);
+                    }
                 }
                 if is_poll_tool(&name, args) {
                     *tr.polls.entry(name.clone()).or_default() += 1;
@@ -1118,12 +1128,28 @@ pub fn parse_turn_items(
                 s.compactions.unknown += 1;
             }
             "error" => {
-                let key = p
+                let raw_class = p
                     .failure
                     .and_then(|f| f.class)
                     .unwrap_or_else(|| "provider_error".into());
-                *s.api_errors.entry(key).or_default() += 1;
-                tr.api_error_lines.push(ord);
+                let lower = raw_class.to_ascii_lowercase();
+                if lower.starts_with("rate_limit")
+                    || lower.contains("quota")
+                    || lower.contains("resource_exhausted")
+                {
+                    let key = if lower.starts_with("rate_limit") {
+                        raw_class.clone()
+                    } else {
+                        format!("rate_limit:{raw_class}")
+                    };
+                    *s.api_errors.entry(key).or_default() += 1;
+                    s.rate_limits.limit_errors += 1;
+                    tr.rate_limit_lines.push(ord);
+                    *s.rate_limits.limit_types.entry(raw_class).or_default() += 1;
+                } else {
+                    *s.api_errors.entry(raw_class).or_default() += 1;
+                    tr.api_error_lines.push(ord);
+                }
             }
             "run_interrupt_result" => {
                 s.aborts += 1;
@@ -1323,6 +1349,34 @@ mod tests {
     }
 
     #[test]
+    fn parallel_out_of_order_tool_completion_keeps_max_turn_time_and_ignores_non_subagent_bodies() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        // Tool 1 takes 60s; Tool 2 finishes in 1s and prints a fake subagent snippet.
+        let text = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T09:00:00Z","content":"hi"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T09:00:02Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":10,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"sleep 60\""}},{"name":"read_file","args":{"Path":"\"/work/proj/log.txt\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:02Z","content":"Created At: 2026-11-30T09:00:02Z\nCompleted At: 2026-11-30T09:01:02Z\nCommand exited with code 0.\n"}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:02Z","content":"Created At: 2026-11-30T09:00:02Z\nCompleted At: 2026-11-30T09:00:03Z\nCreated the following subagent:\n{\"conversationId\": \"99999999-9999-9999-9999-999999999999\"}\n"}"#,
+        ]
+        .join("\n");
+        let p = parse_transcript(
+            "11111111-2222-3333-4444-555555555555",
+            Path::new("/tmp/transcript.jsonl"),
+            &text,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        // Active turn time must keep the 09:01:02 max completion (62s), not regress to 09:00:03 (3s).
+        assert_eq!(p.session.active_ms, Some(62_000));
+        // read_file body must NOT inject a child subagent.
+        assert!(p.children.is_empty());
+    }
+
+    #[test]
     fn turn_items_reconstruct_rotated_session() {
         let pricing = Pricing::load(None).unwrap();
         let tz = TimeZone::UTC;
@@ -1363,6 +1417,27 @@ mod tests {
                 updated_at: "2026-11-28T13:00:07Z".into(),
                 payload_json: r#"{"startedAt":"2026-11-28T13:00:07Z","completedAt":"2026-11-28T13:00:07Z","failure":{"class":"provider_error"}}"#.into(),
             },
+            TurnItem {
+                ordinal: 6,
+                kind: "error".into(),
+                status: "failed".into(),
+                updated_at: "2026-11-28T13:00:08Z".into(),
+                payload_json: r#"{"startedAt":"2026-11-28T13:00:08Z","completedAt":"2026-11-28T13:00:08Z","failure":{"class":"rate_limit_exceeded"}}"#.into(),
+            },
+            TurnItem {
+                ordinal: 7,
+                kind: "dynamic_tool".into(),
+                status: "completed".into(),
+                updated_at: "2026-11-28T13:00:09Z".into(),
+                payload_json: r#"{"startedAt":"2026-11-28T13:00:08Z","completedAt":"2026-11-28T13:00:09Z","toolName":"grep_search","input":{"SearchPath":"docs/research"},"output":"hit"}"#.into(),
+            },
+            TurnItem {
+                ordinal: 8,
+                kind: "dynamic_tool".into(),
+                status: "completed".into(),
+                updated_at: "2026-11-28T13:00:10Z".into(),
+                payload_json: r#"{"startedAt":"2026-11-28T13:00:09Z","completedAt":"2026-11-28T13:00:10Z","toolName":"call_mcp_tool","input":{"ToolName":"archive_search"},"output":"[]"}"#.into(),
+            },
         ];
         let p = parse_turn_items(
             "bbbbbbbb-cccc-dddd-eeee-ffffffffffff",
@@ -1376,13 +1451,21 @@ mod tests {
         assert_eq!(p.session.total, None);
         assert_eq!(p.session.transcript.as_ref().unwrap().status, "turn-items");
         assert_eq!(p.session.turns, Some(1));
-        assert_eq!(p.session.active_ms, Some(5000));
+        assert_eq!(p.session.active_ms, Some(10_000));
         assert_eq!(p.session.tools["Read"].calls, 1);
         assert_eq!(p.session.tools["run_command"].errors, 1);
         assert_eq!(p.session.reads.as_ref().unwrap().calls, 1);
-        assert_eq!(p.session.archive.as_ref().unwrap().reads, Some(1));
+        let arch = p.session.archive.as_ref().unwrap();
+        assert_eq!(arch.reads, Some(1));
+        assert_eq!(arch.greps, Some(1));
+        assert_eq!(arch.searches, 1);
         assert_eq!(p.session.compactions.count, 1);
         assert_eq!(p.session.api_errors.get("provider_error"), Some(&1));
+        assert_eq!(p.session.rate_limits.limit_errors, 1);
+        assert_eq!(
+            p.session.rate_limits.limit_types.get("rate_limit_exceeded"),
+            Some(&1)
+        );
         assert_eq!(
             p.trace.locator_prefix.as_deref(),
             Some("thread:T-rot ordinal ")

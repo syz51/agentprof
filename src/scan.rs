@@ -434,11 +434,28 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         match_basis: String,
         raw_cwd: Option<String>,
         title: Option<String>,
-        fallback_thread: Option<String>,
+        /// `(t3_thread_id, exclusive)`: `exclusive` is true when that T3 thread
+        /// links to no other native session or provider.
+        fallback_thread: Option<(String, bool)>,
         depth: u64,
     }
     let mut ag_seeds: BTreeMap<String, AgSeed> = BTreeMap::new();
     for t in t3data.iter().flat_map(|d| &d.threads) {
+        let native_link_count = t
+            .links
+            .iter()
+            .filter(|l| {
+                matches!(
+                    l,
+                    Link::Thread { .. } | Link::ClaudeAgent { .. } | Link::AntigravityAgent { .. }
+                )
+            })
+            .count();
+        let exclusive = native_link_count <= 1
+            && t.session
+                .t3
+                .as_ref()
+                .is_none_or(|info| info.runs_by_provider.keys().all(|p| p == "antigravity"));
         for l in &t.links {
             match l {
                 Link::Thread { source, id } => match source.as_str() {
@@ -449,7 +466,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                         codex_linked.insert(id.clone());
                     }
                     "antigravity" => {
-                        let fallback = t.has_turn_items.then(|| t.session.id.clone());
+                        let fallback = t.has_turn_items.then(|| (t.session.id.clone(), exclusive));
                         ag_seeds
                             .entry(id.clone())
                             .and_modify(|e| {
@@ -485,7 +502,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                     _ => {}
                 },
                 Link::AntigravityAgent { id, parent_id } => {
-                    let fallback = t.has_turn_items.then(|| t.session.id.clone());
+                    let fallback = t.has_turn_items.then(|| (t.session.id.clone(), exclusive));
                     ag_seeds
                         .entry(id.clone())
                         .and_modify(|e| {
@@ -982,47 +999,48 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             context_ratio: th.context_ratio,
             archive: &inp.archive,
         };
-        // Process main seeds before subagent seeds so parent transcripts can
-        // enrich child subagents with `invoke_subagent` agent_type and depth.
+        // Process main seeds first (BFS through `invoke_subagent` children),
+        // holding T3-seeded subagents in `pending_subs` so any child discovered
+        // from its parent transcript is always parsed after its parent and gets
+        // accurate `agent_type` and nested `depth`. Remaining T3-seeded subagents
+        // (whose parent rotated) are then drained in parent-before-child order.
         let mut queue: VecDeque<AgSeed> = VecDeque::new();
-        let mut queued: HashSet<String> = HashSet::new();
-        let mut sub_seeds = Vec::new();
-        for (_, seed) in ag_seeds {
-            queued.insert(seed.id.clone());
+        let mut pending_subs: BTreeMap<String, AgSeed> = BTreeMap::new();
+        let mut emitted: HashSet<String> = HashSet::new();
+        for (id, seed) in ag_seeds {
             if seed.role == "main" {
                 queue.push_back(seed);
             } else {
-                sub_seeds.push(seed);
+                pending_subs.insert(id, seed);
             }
         }
-        queue.extend(sub_seeds);
-        let mut emitted: HashSet<String> = HashSet::new();
-        let mut enrichment: HashMap<String, (String, Option<String>, u64)> = HashMap::new();
         let (mut main, mut sub) = (0u64, 0u64);
         let mut by_basis = BTreeMap::<String, u64>::new();
         let mut status = BTreeMap::<String, u64>::new();
 
-        while let Some(mut seed) = queue.pop_front() {
+        loop {
+            if queue.is_empty() {
+                // Pick the next remaining T3-seeded subagent whose parent is not
+                // also still waiting in `pending_subs` (or the first in order on a cycle).
+                let next_id = pending_subs
+                    .iter()
+                    .find(|(_, s)| {
+                        s.parent_id
+                            .as_deref()
+                            .is_none_or(|p| !pending_subs.contains_key(p))
+                    })
+                    .or_else(|| pending_subs.iter().next())
+                    .map(|(k, _)| k.clone());
+                let Some(id) = next_id else { break };
+                if let Some(seed) = pending_subs.remove(&id) {
+                    queue.push_back(seed);
+                }
+            }
+            let Some(seed) = queue.pop_front() else {
+                break;
+            };
             if !emitted.insert(seed.id.clone()) {
                 continue;
-            }
-            if let Some((p_id, a_type, depth)) = enrichment.get(&seed.id) {
-                if seed.parent_id.is_none() {
-                    seed.parent_id = Some(p_id.clone());
-                }
-                if let Some(sp) = &mut seed.spawn {
-                    if sp.agent_type.is_none() {
-                        sp.agent_type = a_type.clone();
-                    }
-                    sp.depth = Some(*depth);
-                } else if seed.role == "subagent" {
-                    seed.spawn = Some(Spawn {
-                        mechanism: "antigravity-subagent".into(),
-                        agent_type: a_type.clone(),
-                        depth: Some(*depth),
-                    });
-                }
-                seed.depth = *depth;
             }
             let meta = antigravity::Meta {
                 raw_cwd: seed.raw_cwd.clone(),
@@ -1054,10 +1072,10 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 }
             }
             if parsed.is_none()
-                && let Some(t3_tid) = &seed.fallback_thread
+                && let Some((t3_tid, exclusive)) = &seed.fallback_thread
                 && let Some(conn) = &t3_conn
             {
-                let items = t3::load_turn_items(conn, t3_tid)?;
+                let items = t3::load_turn_items(conn, t3_tid, &seed.id, *exclusive)?;
                 if !items.is_empty() {
                     parsed = Some(antigravity::parse_turn_items(
                         &seed.id, t3_tid, &inp.t3_db, &items, meta, &ag_cx,
@@ -1066,10 +1084,25 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             }
             let Some(p) = parsed else { continue };
             for child in p.children {
-                enrichment
-                    .entry(child.conversation_id.clone())
-                    .or_insert_with(|| (seed.id.clone(), child.agent_type.clone(), seed.depth + 1));
-                if queued.insert(child.conversation_id.clone()) {
+                if emitted.contains(&child.conversation_id) {
+                    continue;
+                }
+                let child_depth = seed.depth + 1;
+                if let Some(mut existing) = pending_subs.remove(&child.conversation_id) {
+                    existing.parent_id = Some(seed.id.clone());
+                    existing.depth = child_depth;
+                    existing.spawn = Some(Spawn {
+                        mechanism: "antigravity-subagent".into(),
+                        agent_type: child
+                            .agent_type
+                            .or_else(|| existing.spawn.as_ref().and_then(|s| s.agent_type.clone())),
+                        depth: Some(child_depth),
+                    });
+                    if existing.raw_cwd.is_none() {
+                        existing.raw_cwd = seed.raw_cwd.clone();
+                    }
+                    queue.push_back(existing);
+                } else {
                     queue.push_back(AgSeed {
                         id: child.conversation_id,
                         role: "subagent".into(),
@@ -1077,13 +1110,13 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                         spawn: Some(Spawn {
                             mechanism: "antigravity-subagent".into(),
                             agent_type: child.agent_type,
-                            depth: Some(seed.depth + 1),
+                            depth: Some(child_depth),
                         }),
                         match_basis: "parent".into(),
                         raw_cwd: seed.raw_cwd.clone(),
                         title: None,
                         fallback_thread: None,
-                        depth: seed.depth + 1,
+                        depth: child_depth,
                     });
                 }
             }
@@ -1410,14 +1443,19 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     let mut union = BTreeMap::new();
     let mut all = Vec::new();
     let mut native = Vec::new();
+    let mut claude_codex = Vec::new();
     for (src, iv) in intervals {
         if src != "t3" {
             native.extend(iv.iter().copied());
+        }
+        if matches!(src, "claude" | "codex") {
+            claude_codex.extend(iv.iter().copied());
         }
         all.extend(iv.iter().copied());
         union.insert(src, union_ms(iv));
     }
     let union_native = union_ms(native);
+    let union_claude_codex = union_ms(claude_codex);
     let mut active_unknown = BTreeMap::<&str, u64>::new();
     for s in sessions.iter().filter(|s| s.active_ms.is_none()) {
         *active_unknown.entry(s.source.as_str()).or_default() += 1;
@@ -1488,7 +1526,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         "cross_checks": checks,
         "active_union_ms": {
             "by_source": union,
-            "claude_and_codex": union_native,
+            "claude_and_codex": union_claude_codex,
             "native_sources": union_native,
             "all_sources": union_all,
             "basis": "union of the sessions' turn intervals (claude, codex, antigravity) or run intervals (t3), so concurrent sessions are not double counted",

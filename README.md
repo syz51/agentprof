@@ -234,7 +234,7 @@ Lab reads these as lesson metrics: `agentprof:session.archive.searches`, `agentp
   - **Antigravity:** over turns, the time from `USER_INPUT` (or the initial `SYSTEM_MESSAGE` / `PLANNER_RESPONSE` for subagents) to the turn's last `PLANNER_RESPONSE`, `GENERIC` tool result or `CHECKPOINT`. When `transcript.jsonl` rotated, reconstructed from `orchestration_v2_projection_turn_items` timestamps.
   - **T3:** the sum over runs of `completedAt − startedAt`.
 - Active time and turns are null, not 0, when the record has no turn events or no timed turn. The unions in `scan.json` leave those sessions out and count them under `sessions_with_unknown_active_time`.
-- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source, Claude plus Codex, and all sources.
+- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source (`by_source`), Claude plus Codex (`claude_and_codex`), all native sources (`native_sources`), and all sources (`all_sources`).
 
 ### Cost
 

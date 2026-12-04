@@ -81,16 +81,15 @@ fn is_uuid_like(s: &str) -> bool {
 
 /// Extracts `(parent_uuid, child_uuid)` from an Antigravity subagent turn-item
 /// id or `nativeItemRef.nativeId`:
-/// `...:<parent_uuid>:call_<digits>:transcript:<child_uuid>:step:...`.
+/// `turn-item:provider:antigravity:...:<parent_uuid>:call_<digits>:transcript:<child_uuid>:step:...`.
 pub fn extract_antigravity_transcript_link(id: &str) -> Option<(Option<String>, String)> {
     let dec = percent_decode(id);
+    if !dec.contains("provider:antigravity") {
+        return None;
+    }
     let (before, after) = dec.split_once(":transcript:")?;
     let child = after.split(':').next()?;
-    if child.is_empty()
-        || !child
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
-    {
+    if !is_uuid_like(child) {
         return None;
     }
     let parent = before
@@ -98,6 +97,38 @@ pub fn extract_antigravity_transcript_link(id: &str) -> Option<(Option<String>, 
         .find(|seg| is_uuid_like(seg))
         .map(str::to_string);
     Some((parent, child.to_string()))
+}
+
+/// True when `id` explicitly names a provider other than `antigravity`.
+fn names_other_provider(id: &str) -> bool {
+    let Some((_, rest)) = id.split_once(":provider:") else {
+        return false;
+    };
+    let driver = rest.split(':').next().unwrap_or("");
+    !driver.is_empty() && driver != "antigravity"
+}
+
+/// Extracts the Antigravity conversation UUID from a turn item's
+/// `provider_turn_id` or `turn_item_id`, if one is encoded there.
+fn antigravity_uuid_in_item(turn_item_id: &str, provider_turn_id: Option<&str>) -> Option<String> {
+    if let Some((_, child)) = extract_antigravity_transcript_link(turn_item_id) {
+        return Some(child);
+    }
+    if let Some(pt) = provider_turn_id {
+        let dec = percent_decode(pt);
+        if dec.contains("provider:antigravity")
+            && let Some(u) = dec.split(':').find(|seg| is_uuid_like(seg))
+        {
+            return Some(u.to_string());
+        }
+    }
+    let dec = percent_decode(turn_item_id);
+    if dec.contains("provider:antigravity")
+        && let Some(u) = dec.split(':').find(|seg| is_uuid_like(seg))
+    {
+        return Some(u.to_string());
+    }
+    None
 }
 
 /// Decodes `%XX` escapes once.
@@ -344,7 +375,7 @@ pub fn load(
             "select ti.thread_id, ti.turn_item_id
              from orchestration_v2_projection_turn_items ti
              join orchestration_v2_projection_threads t on t.thread_id = ti.thread_id
-             where t.project_id = ?1 and ti.turn_item_id like '%transcript%'",
+             where t.project_id = ?1 and ti.turn_item_id like '%provider:antigravity%transcript%'",
         )?;
         for r in st.query_map([&pid], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -550,7 +581,7 @@ pub fn load(
                 }
             }
         }
-        if let Some(sub_links) = ag_sub_links.get(&row.id) {
+        if is_subagent && let Some(sub_links) = ag_sub_links.get(&row.id) {
             for (parent_id, id) in sub_links {
                 links.push(Link::AntigravityAgent {
                     id: id.clone(),
@@ -613,31 +644,62 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
     Ok(found.is_some())
 }
 
-/// Loads all `orchestration_v2_projection_turn_items` rows for one thread,
-/// ordered by `ordinal`. Returns an empty vector when the table does not exist.
-pub fn load_turn_items(conn: &Connection, thread_id: &str) -> Result<Vec<TurnItem>> {
+/// Loads `orchestration_v2_projection_turn_items` rows for one Antigravity
+/// conversation (`native_uuid`) on `thread_id`, ordered by `ordinal`.
+///
+/// Items naming another provider or another Antigravity conversation UUID are
+/// excluded. Unscoped items (e.g. `user_message` without a `provider_turn_id`)
+/// are included only when `exclusive` is true (this thread links to no other
+/// native session or provider), preventing double counting across multi-session
+/// or multi-provider T3 threads. Returns an empty vector when the table does
+/// not exist.
+pub fn load_turn_items(
+    conn: &Connection,
+    thread_id: &str,
+    native_uuid: &str,
+    exclusive: bool,
+) -> Result<Vec<TurnItem>> {
     if !table_exists(conn, "orchestration_v2_projection_turn_items")? {
         return Ok(Vec::new());
     }
     let mut st = conn.prepare(
-        "select ordinal, type, status, updated_at, payload_json
+        "select turn_item_id, provider_thread_id, provider_turn_id, ordinal, type, status, updated_at, payload_json
          from orchestration_v2_projection_turn_items
          where thread_id = ?1
          order by ordinal",
     )?;
-    let rows = st
-        .query_map([thread_id], |r| {
-            Ok(TurnItem {
-                ordinal: r.get(0)?,
-                kind: r.get(1)?,
-                status: r.get(2)?,
-                updated_at: r.get(3)?,
-                payload_json: r.get(4)?,
-            })
-        })?
-        .collect::<rusqlite::Result<_>>()
-        .with_context(|| format!("reading turn items for T3 thread {thread_id}"))?;
-    Ok(rows)
+    let mut out = Vec::new();
+    let rows = st.query_map([thread_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            TurnItem {
+                ordinal: r.get(3)?,
+                kind: r.get(4)?,
+                status: r.get(5)?,
+                updated_at: r.get(6)?,
+                payload_json: r.get(7)?,
+            },
+        ))
+    })?;
+    for row in rows {
+        let (tiid, ptid, pturn, item) =
+            row.with_context(|| format!("reading turn items for T3 thread {thread_id}"))?;
+        if names_other_provider(&tiid)
+            || ptid.as_deref().is_some_and(names_other_provider)
+            || pturn.as_deref().is_some_and(names_other_provider)
+        {
+            continue;
+        }
+        match antigravity_uuid_in_item(&tiid, pturn.as_deref()) {
+            Some(u) if u == native_uuid => out.push(item),
+            Some(_) => {}
+            None if exclusive => out.push(item),
+            None => {}
+        }
+    }
+    Ok(out)
 }
 
 pub fn open(path: &Path) -> Result<(Connection, &'static str)> {
@@ -710,6 +772,19 @@ mod tests {
         );
         assert_eq!(
             extract_antigravity_transcript_link("turn-item:x:transcript:../bad:step:1"),
+            None
+        );
+        // Non-antigravity provider or non-UUID child id must be rejected.
+        assert_eq!(
+            extract_antigravity_transcript_link(
+                "turn-item:provider:claudeAgent:native-item:transcript%3A423f7d7e-1b14-43bd-8325-2f32c29c342b"
+            ),
+            None
+        );
+        assert_eq!(
+            extract_antigravity_transcript_link(
+                "turn-item:provider:antigravity:native-item:x%3Atranscript%3Anot-a-uuid"
+            ),
             None
         );
     }
