@@ -1374,3 +1374,381 @@ fn native_subagent_thread_links_by_its_fork_node_and_unpriced_requests_are_count
         "{text}"
     );
 }
+
+#[test]
+fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ag_dir = root.join("antigravity");
+    let brain = ag_dir.join("deadbeef/antigravity-acp/brain");
+    let write_tr = |uuid: &str, body: &str| {
+        let p = brain
+            .join(uuid)
+            .join(".system_generated/logs/transcript.jsonl");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    };
+
+    let u_main = "11111111-1111-1111-1111-111111111111";
+    let u_child = "22222222-2222-2222-2222-222222222222";
+    let u_orphan = "33333333-3333-3333-3333-333333333333";
+    let u_grand = "44444444-4444-4444-4444-444444444444";
+    let u_rot = "55555555-5555-5555-5555-555555555555";
+    let u_sub_rot = "66666666-6666-6666-6666-666666666666";
+    let u_gone = "77777777-7777-7777-7777-777777777777";
+
+    // Main transcript with tokens, checkpoint, archive lookup, error, and two child subagents.
+    let main_tr = [
+        format!(
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-11-30T09:00:00Z","content":"{SECRET_PROMPT}"}}"#
+        ),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T09:00:02Z","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":10000,"output_tokens":300,"tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/docs/research/START.md\"","StartLine":"1","EndLine":"20"}},{"name":"run_command","args":{"CommandLine":"\"lab search nothing\""}},{"name":"invoke_subagent","args":{"TypeName":"\"self\"","Role":"\"Diff Reviewer\""}},{"name":"invoke_subagent","args":{"TypeName":"\"research\"","Role":"\"Scout\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:03Z","content":"Created At: 2026-11-30T09:00:02Z\nCompleted At: 2026-11-30T09:00:03Z\n{SECRET_OUTPUT}"}}"#
+        ),
+        r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:04Z","content":"Created At: 2026-11-30T09:00:03Z\nCompleted At: 2026-11-30T09:00:04Z\nCommand exited with code 1.\n\nno match"}"#.to_string(),
+        format!(
+            r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:05Z","content":"Created At: 2026-11-30T09:00:04Z\nCompleted At: 2026-11-30T09:00:05Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{u_child}\"\n}}\n"}}"#
+        ),
+        format!(
+            r#"{{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:06Z","content":"Created At: 2026-11-30T09:00:05Z\nCompleted At: 2026-11-30T09:00:06Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{u_orphan}\"\n}}\n"}}"#
+        ),
+        r##"{"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-11-30T09:00:10Z","input_tokens":500,"cache_read_tokens":15000,"output_tokens":100,"content":"# Resuming"}"##.to_string(),
+        r#"{"step_index":7,"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE","created_at":"2026-11-30T09:00:11Z","error":"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity"}"#.to_string(),
+    ]
+    .join("\n")
+        + "\n";
+    write_tr(u_main, &main_tr);
+
+    // Child 1 (also mirrored in T3 thread:subagent:agsub1) spawns grandchild u_grand.
+    let child_tr = [
+        r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-30T09:00:05Z","content":"review diff"}"#.to_string(),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T09:00:07Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":1000,"output_tokens":50,"tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"\"self\"","Role":"\"Nested\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-11-30T09:00:08Z","content":"Created At: 2026-11-30T09:00:07Z\nCompleted At: 2026-11-30T09:00:08Z\nCreated the following subagent:\n{{\n  \"conversationId\": \"{u_grand}\"\n}}\n"}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    write_tr(u_child, &child_tr);
+
+    // Orphan child (not mirrored in T3) and grandchild.
+    let small_tr = r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-11-30T09:00:06Z","content":"work"}
+{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-11-30T09:00:09Z","model":"gemini-4-neon-high","input_tokens":300,"cache_read_tokens":0,"output_tokens":20,"tool_calls":[]}
+"#;
+    write_tr(u_orphan, small_tr);
+    write_tr(u_grand, small_tr);
+
+    // Build T3 SQLite DB including orchestration_v2_projection_turn_items.
+    let db = root.join("t3/statev2.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(
+        "create table projection_projects (project_id text, title text, workspace_root text, deleted_at text);
+         create table orchestration_v2_projection_threads (thread_id text, project_id text, title text, default_provider text,
+            created_at text, updated_at text, archived_at text, deleted_at text, payload_json text);
+         create table orchestration_v2_projection_runs (run_id text, thread_id text, ordinal integer, provider text, status text, payload_json text);
+         create table orchestration_v2_projection_provider_threads (provider_thread_id text, thread_id text, payload_json text);
+         create table orchestration_v2_projection_provider_turns (provider_turn_id text, thread_id text, payload_json text);
+         create table orchestration_v2_projection_turn_items (turn_item_id text primary key, thread_id text not null, run_id text, node_id text,
+            provider_thread_id text, provider_turn_id text, parent_item_id text, ordinal integer not null, type text not null,
+            status text not null, updated_at text not null, payload_json text not null);
+         insert into projection_projects values ('p1', 'Proj', '/work/proj', null);",
+    )
+    .unwrap();
+
+    let ins_thread = |id: &str, payload: &str| {
+        c.execute(
+            "insert into orchestration_v2_projection_threads values (?1, 'p1', ?2, 'antigravity', '2026-11-30T09:00:00Z', '2026-11-30T09:10:00Z', null, null, ?3)",
+            params![id, SECRET_TITLE, payload],
+        )
+        .unwrap();
+    };
+    let ins_run = |thread: &str, start: &str, end: &str| {
+        let payload = format!(
+            r#"{{"modelSelection":{{"model":"gemini-4-neon","options":[{{"id":"thought_level","value":"high"}}]}},"startedAt":"{start}","completedAt":"{end}"}}"#
+        );
+        c.execute(
+            "insert into orchestration_v2_projection_runs values (?1, ?2, 1, 'antigravity', 'completed', ?3)",
+            params![format!("run:{thread}:1"), thread, payload],
+        )
+        .unwrap();
+    };
+    let ins_pt = |thread: &str, native: &str| {
+        let payload = format!(
+            r#"{{"nativeThreadRef":{{"driver":"antigravity","nativeId":"{native}","strength":"strong"}}}}"#
+        );
+        c.execute(
+            "insert into orchestration_v2_projection_provider_threads values (?1, ?2, ?3)",
+            params![
+                format!("provider-thread:provider:antigravity:native-thread:pending%3A{thread}"),
+                thread,
+                payload
+            ],
+        )
+        .unwrap();
+    };
+    let ins_ti = |tiid: &str,
+                  thread: &str,
+                  ord: i64,
+                  kind: &str,
+                  status: &str,
+                  ts: &str,
+                  payload: &str| {
+        c.execute(
+            "insert into orchestration_v2_projection_turn_items values (?1, ?2, null, null, null, null, null, ?3, ?4, ?5, ?6, ?7)",
+            params![tiid, thread, ord, kind, status, ts, payload],
+        )
+        .unwrap();
+    };
+
+    // 1. Live main thread.
+    ins_thread("T-ag-live", "{}");
+    ins_pt("T-ag-live", u_main);
+    ins_run("T-ag-live", "2026-11-30T09:00:00Z", "2026-11-30T09:00:15Z");
+
+    // 2. Live subagent mirror thread (linked via :transcript:<u_child> in turn_items).
+    ins_thread(
+        "thread:subagent:agsub1",
+        r#"{"lineage":{"parentThreadId":"T-ag-live","relationshipToParent":"subagent"},"creationSource":"provider"}"#,
+    );
+    ins_ti(
+        &format!(
+            "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A{u_main}%3Acall_1%3Atranscript%3A{u_child}%3Astep%3A1%3Atool%3A0"
+        ),
+        "thread:subagent:agsub1",
+        1,
+        "dynamic_tool",
+        "completed",
+        "2026-11-30T09:00:07Z",
+        r#"{"startedAt":"2026-11-30T09:00:06Z","completedAt":"2026-11-30T09:00:07Z","toolName":"Read","input":{"Path":"/work/proj/README.md"},"output":"ok"}"#,
+    );
+
+    // 3. Rotated main thread (no transcript.jsonl on disk; reconstructed from turn_items).
+    ins_thread("T-ag-rot", "{}");
+    ins_pt("T-ag-rot", u_rot);
+    ins_run("T-ag-rot", "2026-11-28T10:00:00Z", "2026-11-28T10:01:00Z");
+    ins_ti(
+        "ti-rot-1",
+        "T-ag-rot",
+        1,
+        "user_message",
+        "completed",
+        "2026-11-28T10:00:00Z",
+        &format!(
+            r#"{{"startedAt":"2026-11-28T10:00:00Z","completedAt":"2026-11-28T10:00:00Z","text":"{SECRET_PROMPT}"}}"#
+        ),
+    );
+    ins_ti(
+        "ti-rot-2",
+        "T-ag-rot",
+        2,
+        "dynamic_tool",
+        "completed",
+        "2026-11-28T10:00:02Z",
+        &format!(
+            r#"{{"startedAt":"2026-11-28T10:00:01Z","completedAt":"2026-11-28T10:00:02Z","toolName":"Read","input":{{"Path":"/work/proj/docs/research/START.md"}},"output":"{SECRET_OUTPUT}"}}"#
+        ),
+    );
+    // 4 identical commands -> repeated-command finding citing the SQLite turn item.
+    for k in 0..4 {
+        ins_ti(
+            &format!("ti-rot-cmd-{k}"),
+            "T-ag-rot",
+            10 + k,
+            "command_execution",
+            "completed",
+            "2026-11-28T10:00:10Z",
+            r#"{"startedAt":"2026-11-28T10:00:09Z","completedAt":"2026-11-28T10:00:10Z","input":"cargo check","output":"Command exited with code 0.\nok"}"#,
+        );
+    }
+    ins_ti(
+        "ti-rot-comp",
+        "T-ag-rot",
+        20,
+        "compaction",
+        "completed",
+        "2026-11-28T10:00:20Z",
+        r#"{"startedAt":"2026-11-28T10:00:19Z","completedAt":"2026-11-28T10:00:20Z"}"#,
+    );
+
+    // 4. Rotated subagent thread (no transcript.jsonl on disk; reconstructed from turn_items).
+    ins_thread(
+        "thread:subagent:agsub-rot",
+        r#"{"lineage":{"parentThreadId":"T-ag-rot","relationshipToParent":"subagent"},"creationSource":"provider"}"#,
+    );
+    ins_ti(
+        &format!(
+            "turn-item:provider:antigravity:native-item:provider-instance%3Aantigravity%3A{u_rot}%3Acall_2%3Atranscript%3A{u_sub_rot}%3Astep%3A1%3Atool%3A0"
+        ),
+        "thread:subagent:agsub-rot",
+        1,
+        "command_execution",
+        "failed",
+        "2026-11-28T10:00:30Z",
+        r#"{"startedAt":"2026-11-28T10:00:25Z","completedAt":"2026-11-28T10:00:30Z","input":"cargo test","output":"Command exited with code 101.\nfailed"}"#,
+    );
+
+    // 5. Missing thread with NO transcript.jsonl and NO turn_items -> stays t3-unlinked.
+    ins_thread("T-ag-gone", "{}");
+    ins_pt("T-ag-gone", u_gone);
+    ins_run("T-ag-gone", "2026-11-27T10:00:00Z", "2026-11-27T10:00:05Z");
+    drop(c);
+
+    let out = root.join("out");
+    let res = scan(
+        root,
+        &[
+            "--project",
+            "/work/proj",
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            db.to_str().unwrap(),
+            "--antigravity-dir",
+            ag_dir.to_str().unwrap(),
+            "--archive-root",
+            "docs/research",
+        ],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    // Verify live Antigravity sessions (main + 3 subagents: child1, orphan, grandchild).
+    let s_main = session(&rows, &format!("antigravity:{u_main}"));
+    assert_eq!(s_main["role"], "main");
+    assert_eq!(s_main["match_basis"], "t3-link");
+    assert_eq!(s_main["t3_thread_id"], "T-ag-live");
+    assert_eq!(s_main["t3_link"], "thread-ref");
+    assert_eq!(s_main["total"]["requests"], 2);
+    assert_eq!(s_main["total"]["tokens"]["input"], 2500);
+    assert_eq!(s_main["total"]["tokens"]["cache_read"], 25_000);
+    assert_eq!(s_main["total"]["tokens"]["output"], 400);
+    assert_eq!(s_main["compactions"]["count"], 1);
+    assert_eq!(s_main["api_errors"]["http_503"], 1);
+    assert_eq!(s_main["tools"]["run_command"]["errors"], 0);
+    assert_eq!(s_main["archive"]["no_hit_searches"], 1);
+    assert_eq!(s_main["archive"]["reads"], 1);
+
+    // Child 1 is linked from T3 AND enriched by parent invoke_subagent, emitted once.
+    let child_count = rows
+        .iter()
+        .filter(|s| s["source"] == "antigravity" && s["id"] == u_child)
+        .count();
+    assert_eq!(child_count, 1);
+    let s_child = session(&rows, &format!("antigravity:{u_child}"));
+    assert_eq!(s_child["role"], "subagent");
+    assert_eq!(s_child["parent_id"], u_main);
+    assert_eq!(s_child["spawn"]["mechanism"], "antigravity-subagent");
+    assert_eq!(s_child["spawn"]["agent_type"], "self");
+    assert_eq!(s_child["spawn"]["depth"], 1);
+    assert_eq!(s_child["t3_thread_id"], "thread:subagent:agsub1");
+    assert_eq!(s_child["t3_link"], "agent-ref");
+
+    // Orphan child and grandchild discovered via parent invoke_subagent recursion.
+    let s_orphan = session(&rows, &format!("antigravity:{u_orphan}"));
+    assert_eq!(s_orphan["match_basis"], "parent");
+    assert_eq!(s_orphan["role"], "subagent");
+    assert_eq!(s_orphan["parent_id"], u_main);
+    assert_eq!(s_orphan["spawn"]["agent_type"], "research");
+    assert_eq!(s_orphan["spawn"]["depth"], 1);
+
+    let s_grand = session(&rows, &format!("antigravity:{u_grand}"));
+    assert_eq!(s_grand["match_basis"], "parent");
+    assert_eq!(s_grand["role"], "subagent");
+    assert_eq!(s_grand["parent_id"], u_child);
+    assert_eq!(s_grand["spawn"]["depth"], 2);
+
+    // Rotated main and subagent sessions reconstructed from turn_items.
+    let s_rot = session(&rows, &format!("antigravity:{u_rot}"));
+    assert_eq!(s_rot["transcript"]["status"], "turn-items");
+    assert_eq!(s_rot["total"], Value::Null);
+    assert_eq!(s_rot["t3_thread_id"], "T-ag-rot");
+    assert_eq!(s_rot["t3_link"], "turn-items");
+    assert_eq!(s_rot["tools"]["run_command"]["calls"], 4);
+    assert_eq!(s_rot["compactions"]["count"], 1);
+    assert_eq!(s_rot["archive"]["reads"], 1);
+
+    let s_sub_rot = session(&rows, &format!("antigravity:{u_sub_rot}"));
+    assert_eq!(s_sub_rot["transcript"]["status"], "turn-items");
+    assert_eq!(s_sub_rot["role"], "subagent");
+    assert_eq!(s_sub_rot["parent_id"], u_rot);
+    assert_eq!(s_sub_rot["t3_thread_id"], "thread:subagent:agsub-rot");
+    assert_eq!(s_sub_rot["t3_link"], "turn-items");
+    assert_eq!(s_sub_rot["tools"]["run_command"]["errors"], 1);
+
+    // T3 thread linkage and effort (thought_level).
+    let t_live = session(&rows, "t3:T-ag-live");
+    assert_eq!(t_live["t3"]["link_basis"], "thread-ref");
+    assert_eq!(
+        t_live["t3"]["linked"],
+        json!([format!("antigravity:{u_main}")])
+    );
+    assert_eq!(t_live["t3"]["runs_by_effort"]["high"], 1);
+    assert_eq!(
+        session(&rows, "t3:thread:subagent:agsub1")["t3"]["link_basis"],
+        "agent-ref"
+    );
+    assert_eq!(
+        session(&rows, "t3:T-ag-rot")["t3"]["link_basis"],
+        "turn-items"
+    );
+    assert_eq!(
+        session(&rows, "t3:thread:subagent:agsub-rot")["t3"]["link_basis"],
+        "turn-items"
+    );
+    assert_eq!(session(&rows, "t3:T-ag-gone")["t3"]["link_basis"], "none");
+
+    // Findings: only T-ag-gone is t3-unlinked; repeated-command fires on rotated T-ag-rot.
+    let findings = read_jsonl(&out.join("findings.jsonl"));
+    let unlinked: Vec<&str> = findings
+        .iter()
+        .filter(|f| f["rule"] == "t3-unlinked")
+        .map(|f| f["subject"].as_str().unwrap())
+        .collect();
+    assert_eq!(unlinked, vec!["t3:T-ag-gone"]);
+    let rep_cmd = findings
+        .iter()
+        .find(|f| f["rule"] == "repeated-command" && f["subject"] == format!("antigravity:{u_rot}"))
+        .expect("repeated-command on rotated session");
+    assert!(
+        rep_cmd["evidence"][0]["locator"]
+            .as_str()
+            .unwrap()
+            .starts_with("thread:T-ag-rot ordinal ")
+    );
+
+    // Coverage in scan.json.
+    let sj = scan_json(&out);
+    assert_eq!(sj["coverage"]["t3"]["threads"], 5);
+    assert_eq!(sj["coverage"]["t3"]["threads_linked"], 4);
+    assert_eq!(sj["coverage"]["antigravity"]["present"], true);
+    assert_eq!(sj["coverage"]["antigravity"]["transcripts"]["present"], 4);
+    assert_eq!(
+        sj["coverage"]["antigravity"]["transcripts"]["turn-items"],
+        2
+    );
+
+    // Report renders cleanly and obeys privacy rules.
+    let md = report(&out);
+    assert!(md.contains("| antigravity |"), "{md}");
+    assert!(md.contains("| **all native** |"), "{md}");
+    for name in ["sessions.jsonl", "findings.jsonl", "scan.json"] {
+        let text = std::fs::read_to_string(out.join(name)).unwrap();
+        for secret in [SECRET_PROMPT, SECRET_OUTPUT, SECRET_TITLE] {
+            assert!(!text.contains(secret), "{name} leaks {secret}");
+        }
+    }
+    assert!(
+        !md.contains(SECRET_PROMPT) && !md.contains(SECRET_OUTPUT) && !md.contains(SECRET_TITLE)
+    );
+}

@@ -282,14 +282,16 @@ impl Shell<'_, '_> {
                     self.simple(lex.end_command(), piped);
                     piped = false;
                     for delim in heredocs.drain(..) {
-                        loop {
+                        while i < c.len() {
                             let start = i;
                             while c.get(i).is_some_and(|x| *x != '\n') {
                                 i += 1;
                             }
                             let line: String = c[start..i].iter().collect();
                             let at_end = i >= c.len();
-                            i += 1;
+                            if !at_end {
+                                i += 1;
+                            }
                             if at_end || line.trim_start_matches('\t') == delim {
                                 break;
                             }
@@ -736,6 +738,8 @@ mod tests {
             greps("grep 'a|b; c' docs/research/a.md 2>&1 | grep -v 'x y'"),
             1
         );
+        // Unterminated multiple heredocs on one line must not panic.
+        assert_eq!(greps("cmd <<EOF1 <<EOF2\nbody without terminator"), 0);
     }
 
     #[test]

@@ -236,7 +236,16 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
         native.merge(&gr.acc);
         acc_row(&mut o, src, &gr.acc);
     }
-    acc_row(&mut o, "**claude + codex**", &native);
+    let has_ag = by_src.contains_key("antigravity");
+    acc_row(
+        &mut o,
+        if has_ag {
+            "**all native**"
+        } else {
+            "**claude + codex**"
+        },
+        &native,
+    );
     let _ = writeln!(o);
     let _ = writeln!(
         o,
@@ -257,26 +266,37 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
         );
     }
     let _ = writeln!(o);
+    let native_union = g(&["active_union_ms", "native_sources"])
+        .as_i64()
+        .or_else(|| g(&["active_union_ms", "claude_and_codex"]).as_i64());
+    let native_label = if has_ag {
+        "native sources"
+    } else {
+        "Claude and Codex"
+    };
     let _ = writeln!(
         o,
-        "Active time, union across Claude and Codex: {} h; across all sources: {} h. Sums count concurrent sessions (subagents run in parallel with their parent) once each; unions count each moment once. T3 sessions carry no tokens: their tokens are those of the linked native sessions, so T3 never adds to token totals.\n",
-        g(&["active_union_ms", "claude_and_codex"])
-            .as_i64()
-            .map(hours)
-            .unwrap_or_else(|| "–".into()),
+        "Active time, union across {native_label}: {} h; across all sources: {} h. Sums count concurrent sessions (subagents run in parallel with their parent) once each; unions count each moment once. T3 sessions carry no tokens: their tokens are those of the linked native sessions, so T3 never adds to token totals.\n",
+        native_union.map(hours).unwrap_or_else(|| "–".into()),
         g(&["active_union_ms", "all_sources"])
             .as_i64()
             .map(hours)
             .unwrap_or_else(|| "–".into()),
     );
     let _ = writeln!(o, "Definitions:");
-    let mut bases: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut bases: BTreeMap<String, (bool, String, String)> = BTreeMap::new();
     for s in &sessions {
+        let has_tok = s.total.is_some();
         bases
             .entry(s.source.clone())
-            .or_insert((s.active_basis.clone(), s.token_basis.clone()));
+            .and_modify(|e| {
+                if !e.0 && has_tok {
+                    *e = (true, s.active_basis.clone(), s.token_basis.clone());
+                }
+            })
+            .or_insert_with(|| (has_tok, s.active_basis.clone(), s.token_basis.clone()));
     }
-    for (src, (a, t)) in &bases {
+    for (src, (_, a, t)) in &bases {
         let _ = writeln!(o, "- {src} active time — {a}");
         let _ = writeln!(o, "- {src} tokens — {t}");
     }
@@ -442,7 +462,7 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
     let _ = writeln!(o, "## Tool calls\n");
     let _ = writeln!(
         o,
-        "Latency is the time from the call record to its result record. Errors follow each source's `error_basis`: Claude's `is_error` flag; Codex tool output that starts with a failure prefix.\n"
+        "Latency is the time from the call record to its result record. Errors follow each source's `error_basis`: Claude's `is_error` flag; Codex tool output that starts with a failure prefix; Antigravity `ERROR`/`INVALID` status, error field, or non-zero command exit code.\n"
     );
     let mut tools: BTreeMap<(String, String), ToolStat> = BTreeMap::new();
     for s in &sessions {
