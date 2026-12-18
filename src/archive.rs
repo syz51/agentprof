@@ -1,5 +1,5 @@
 //! Archive lookups per session: search-tool calls, greps over the archive
-//! and reads of archive files. The README states what counts.
+//! and reads of archive files. `docs/schemas.md` states what counts.
 
 use std::collections::HashMap;
 

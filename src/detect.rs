@@ -1,4 +1,4 @@
-//! Detectors. Each rule id is documented in the README; thresholds are flags.
+//! Detectors. Each rule id is documented in `docs/rules.md`; thresholds are flags.
 
 use std::collections::{BTreeMap, HashMap};
 
