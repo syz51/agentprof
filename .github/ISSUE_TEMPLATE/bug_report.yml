@@ -1,0 +1,51 @@
+name: Bug report
+description: Something in agentprof produces a wrong count, cost, finding, link, or error.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository is public. Use minimal synthetic excerpts rather than private
+        transcripts or personal paths. Report security problems privately instead (see SECURITY.md).
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - agentprof scan (Claude Code)
+        - agentprof scan (Codex)
+        - agentprof scan (Antigravity)
+        - agentprof scan (T3 Code linkage)
+        - agentprof report
+        - Pricing / cost / billing mode
+        - Detection rules / archive lookups
+        - Schemas / docs / packaging / CI
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What command and inputs you ran, what you expected, and what agentprof reported.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproducer
+      description: Minimal synthetic transcript or database rows, research.toml / pricing.toml snippet, and command sequence.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `agentprof --version`, or the commit you built.
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15 arm64 / Ubuntu 24.04 x86_64, rustc 1.99.1

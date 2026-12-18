@@ -785,7 +785,7 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
     }
     let _ = writeln!(
         o,
-        "\nRule definitions and thresholds are in the agentprof README; the thresholds used are in `scan.json`.\n"
+        "\nRule definitions and thresholds are in `docs/rules.md`; the thresholds used are in `scan.json`.\n"
     );
 
     // ---- Coverage and cross-checks.

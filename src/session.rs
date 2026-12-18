@@ -1,4 +1,4 @@
-//! `rf.session/1` records. The schema is documented in the README.
+//! `rf.session/1` records. The schema is documented in `docs/schemas.md`.
 
 use std::collections::BTreeMap;
 
@@ -158,7 +158,7 @@ pub struct Reads {
 }
 
 /// Archive lookups: calls of the archive search tools, greps over the
-/// archive and reads of archive files. The README states what counts.
+/// archive and reads of archive files. `docs/schemas.md` states what counts.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Archive {
     /// Calls of `lab search`, `lab open`, `lab related` and `lab archive

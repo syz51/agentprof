@@ -2,9 +2,11 @@
 name = "agentprof"
 version = "0.7.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.89"
 license = "MIT OR Apache-2.0"
 description = "Profile coding-agent sessions (Claude Code, Codex, Antigravity, T3 Code): time, tokens, cost and wasteful patterns"
+homepage = "https://github.com/syz51/agentprof"
+repository = "https://github.com/syz51/agentprof"
 readme = "README.md"
 publish = false
 
