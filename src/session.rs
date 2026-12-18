@@ -262,7 +262,7 @@ pub struct Transcript {
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Spawn {
-    /// `claude-task`, `codex-spawn`, `antigravity-subagent`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent).
+    /// `claude-task`, `codex-spawn`, `antigravity-subagent`, `antigravity-workflow`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent).
     pub mechanism: String,
     pub agent_type: Option<String>,
     pub depth: Option<u64>,

@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 
 use crate::session::{Session, Spawn, T3Info};
-use crate::util::{parse_ts, tilde};
+use crate::util::{is_uuid_like, parse_ts, tilde};
 
 /// A reference from a T3 thread to a native session.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,18 +65,6 @@ fn source_of(driver: &str) -> Option<&'static str> {
         "antigravity" => Some("antigravity"),
         _ => None,
     }
-}
-
-fn is_uuid_like(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 36
-        && b[8] == b'-'
-        && b[13] == b'-'
-        && b[18] == b'-'
-        && b[23] == b'-'
-        && b.iter()
-            .enumerate()
-            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
 }
 
 /// Extracts `(parent_uuid, child_uuid)` from an Antigravity subagent turn-item
