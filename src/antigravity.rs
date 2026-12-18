@@ -16,7 +16,9 @@ use crate::detect::Trace;
 use crate::pricing::Pricing;
 use crate::session::{Acc, Reads, Session, Spawn, Tokens, Transcript};
 use crate::t3::TurnItem;
-use crate::util::{day, display_path, host_of, parse_ts, resolve_path, shell_read, tilde};
+use crate::util::{
+    day, display_path, host_of, is_uuid_bytes, parse_ts, resolve_path, shell_read, tilde,
+};
 
 const TRANSCRIPT_REL: &str = ".system_generated/logs/transcript.jsonl";
 
@@ -278,22 +280,6 @@ pub fn extract_subagent_conversation_id(content: &str) -> Option<String> {
     }
 }
 
-fn is_uuid_bytes(b: &[u8]) -> bool {
-    if b.len() != 36 {
-        return false;
-    }
-    for (i, &c) in b.iter().enumerate() {
-        if matches!(i, 8 | 13 | 18 | 23) {
-            if c != b'-' {
-                return false;
-            }
-        } else if !c.is_ascii_hexdigit() {
-            return false;
-        }
-    }
-    true
-}
-
 fn is_safe_task_name(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -310,6 +296,23 @@ fn is_valid_task_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
 }
 
+fn is_workflow_agent_status(s: &str) -> bool {
+    let head = s.trim().split(',').next().unwrap_or("").trim();
+    matches!(
+        head,
+        "done"
+            | "error"
+            | "running"
+            | "failed"
+            | "cancelled"
+            | "canceled"
+            | "killed"
+            | "timeout"
+            | "timed out"
+            | "stopped"
+    )
+}
+
 fn preceding_path_segment(prefix: &str) -> &str {
     let trimmed = prefix.trim_end_matches('/');
     trimmed
@@ -319,18 +322,12 @@ fn preceding_path_segment(prefix: &str) -> &str {
 
 /// Extracts `(conversation_id, agent_type)` pairs from `run_workflow` logs or
 /// result text (`- [agent:<type>] <role>: <status> (<uuid>)[: <result>]`).
-/// Stops at a top-level `Output:` header once a `Logs:` header has been seen,
-/// so script stdout cannot inject fake child agents.
+/// Stops at a top-level `Output:` header so script stdout cannot inject fake
+/// child agents.
 pub fn extract_workflow_children(text: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
-    let mut in_logs = false;
     for line in text.lines() {
-        let trimmed_end = line.trim_end();
-        if trimmed_end == "Logs:" {
-            in_logs = true;
-            continue;
-        }
-        if in_logs && trimmed_end == "Output:" {
+        if line.trim_end() == "Output:" {
             break;
         }
         let trimmed = line.trim_start();
@@ -353,7 +350,9 @@ pub fn extract_workflow_children(text: &str) -> Vec<(String, Option<String>)> {
             let uuid_end = uuid_start + 36;
             if uuid_end < bytes.len()
                 && bytes[uuid_end] == b')'
-                && rest[..open].contains(": ")
+                && rest[..open]
+                    .rsplit_once(": ")
+                    .is_some_and(|(_, status)| is_workflow_agent_status(status))
                 && is_uuid_bytes(&bytes[uuid_start..uuid_end])
                 && bytes
                     .get(uuid_end + 1)
@@ -373,6 +372,9 @@ pub fn extract_workflow_children(text: &str) -> Vec<(String, Option<String>)> {
 /// (`Tool is running as a background task with task id: <conv>/task-<n>`).
 pub fn extract_background_task_id(body: &str) -> Option<String> {
     for line in body.lines() {
+        if line.trim_end() == "Output:" {
+            break;
+        }
         if let Some(rest) = line
             .trim_start()
             .strip_prefix("Tool is running as a background task with task id:")
@@ -387,12 +389,15 @@ pub fn extract_background_task_id(body: &str) -> Option<String> {
 }
 
 /// Extracts a safe `.log` filename under `<conv_id>/.system_generated/tasks/`
-/// from a background task result or notification line.
+/// from a background-task header line before any `Output:` section.
 fn extract_task_log_filename(body: &str, conv_id: &str) -> Option<String> {
     const NEEDLE: &str = "/.system_generated/tasks/";
     for line in body.lines() {
+        if line.trim_end() == "Output:" {
+            break;
+        }
         let trimmed = line.trim_start();
-        if !(trimmed.starts_with("Task logs are available at:") || trimmed.starts_with("Log:")) {
+        if !trimmed.starts_with("Task logs are available at:") {
             continue;
         }
         let mut start = 0;
@@ -426,45 +431,66 @@ fn task_log_filename(task_id: &str, body: &str, conv_id: &str) -> Option<String>
     extract_task_log_filename(body, conv_id)
 }
 
-/// Extracts `<step>` from `<conv_id>/.system_generated/steps/<step>/output.txt`.
+/// Extracts `<step>` from a tool-output truncation header referencing
+/// `<conv_id>/.system_generated/steps/<step>/output.txt` before `Output:`.
 pub fn extract_truncated_step_output(body: &str, conv_id: &str) -> Option<String> {
     const NEEDLE: &str = "/.system_generated/steps/";
     const SUFFIX: &str = "/output.txt";
-    let mut start = 0;
-    while let Some(rel) = body[start..].find(NEEDLE) {
-        let idx = start + rel;
-        if preceding_path_segment(&body[..idx]) == conv_id {
-            let tail = &body[idx + NEEDLE.len()..];
-            if let Some((step, _)) = tail.split_once(SUFFIX)
-                && !step.is_empty()
-                && step.bytes().all(|b| b.is_ascii_digit())
-            {
-                return Some(step.to_string());
-            }
+    for line in body.lines() {
+        if line.trim_end() == "Output:" {
+            break;
         }
-        start = idx + NEEDLE.len();
+        if !line.contains("full output in a file at ") {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(rel) = line[start..].find(NEEDLE) {
+            let idx = start + rel;
+            if preceding_path_segment(&line[..idx]) == conv_id {
+                let tail = &line[idx + NEEDLE.len()..];
+                if let Some((step, _)) = tail.split_once(SUFFIX)
+                    && !step.is_empty()
+                    && step.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Some(step.to_string());
+                }
+            }
+            start = idx + NEEDLE.len();
+        }
     }
     None
 }
 
-/// Extracts the task id from a background-task completion/failure `SYSTEM_MESSAGE`.
-pub fn extract_system_message_task_id(content: &str) -> Option<String> {
-    if let Some(idx) = content.find("sender=") {
-        let tail = &content[idx + "sender=".len()..];
-        let tok = tail.split_whitespace().next().unwrap_or("");
-        if is_valid_task_id(tok) {
-            return Some(tok.to_string());
+/// Extracts candidate task ids from a background-task completion/failure
+/// `SYSTEM_MESSAGE` envelope (header lines before `Logs:`/`Output:`).
+pub fn extract_system_message_task_ids(content: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in content.lines() {
+        let trimmed_end = line.trim_end();
+        if matches!(trimmed_end, "Logs:" | "Output:") {
+            break;
         }
-    }
-    if let Some(idx) = content.find("Task id \"") {
-        let tail = &content[idx + "Task id \"".len()..];
-        if let Some((tok, _)) = tail.split_once('"')
-            && is_valid_task_id(tok)
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("[Message] ")
+            && let Some(idx) = trimmed.find("sender=")
         {
-            return Some(tok.to_string());
+            let tail = &trimmed[idx + "sender=".len()..];
+            let tok = tail.split_whitespace().next().unwrap_or("");
+            if is_valid_task_id(tok) && !ids.iter().any(|x| x == tok) {
+                ids.push(tok.to_string());
+            }
+        }
+        if let Some(idx) = trimmed.find("Task id \"") {
+            let tail = &trimmed[idx + "Task id \"".len()..];
+            if let Some((tok, _)) = tail.split_once('"')
+                && is_valid_task_id(tok)
+                && !ids.iter().any(|x| x == tok)
+            {
+                ids.push(tok.to_string());
+            }
         }
     }
-    None
+    ids
 }
 
 /// Returns `<brain>/<uuid>/.system_generated` when `transcript_path` is
@@ -516,6 +542,55 @@ fn push_workflow_children(
                 raw_cwd: workflow_cwd.clone(),
             },
         );
+    }
+}
+
+struct WorkflowCompanions<'a> {
+    sysgen: Option<&'a Path>,
+    parent_id: &'a str,
+    read_task_logs: BTreeSet<String>,
+    read_step_outputs: BTreeSet<String>,
+}
+
+impl<'a> WorkflowCompanions<'a> {
+    fn new(transcript_path: &'a Path, parent_id: &'a str) -> Self {
+        Self {
+            sysgen: sysgen_dir(transcript_path),
+            parent_id,
+            read_task_logs: BTreeSet::new(),
+            read_step_outputs: BTreeSet::new(),
+        }
+    }
+
+    fn ingest_step_output(
+        &mut self,
+        text: &str,
+        workflow_cwd: &Option<String>,
+        children: &mut Vec<ChildSpawn>,
+    ) {
+        if let Some(sg) = self.sysgen
+            && let Some(step) = extract_truncated_step_output(text, self.parent_id)
+            && self.read_step_outputs.insert(step.clone())
+            && let Some(out) =
+                read_lossy_if_exists(&sg.join("steps").join(&step).join("output.txt"))
+        {
+            push_workflow_children(children, self.parent_id, &out, workflow_cwd);
+        }
+    }
+
+    fn ingest_task_log(
+        &mut self,
+        log_name: Option<String>,
+        workflow_cwd: &Option<String>,
+        children: &mut Vec<ChildSpawn>,
+    ) {
+        if let Some(sg) = self.sysgen
+            && let Some(name) = log_name
+            && self.read_task_logs.insert(name.clone())
+            && let Some(log_text) = read_lossy_if_exists(&sg.join("tasks").join(&name))
+        {
+            push_workflow_children(children, self.parent_id, &log_text, workflow_cwd);
+        }
     }
 }
 
@@ -671,9 +746,7 @@ pub fn parse_transcript(
     let mut pending: VecDeque<PendingCall> = VecDeque::new();
     let mut children: Vec<ChildSpawn> = Vec::new();
     let mut workflow_tasks: BTreeMap<String, Option<String>> = BTreeMap::new();
-    let mut read_task_logs: BTreeSet<String> = BTreeSet::new();
-    let mut read_step_outputs: BTreeSet<String> = BTreeSet::new();
-    let sysgen = sysgen_dir(path);
+    let mut wf_companions = WorkflowCompanions::new(path, id);
     let mut total = Acc::default();
     let mut has_requests = false;
     let mut last_model: Option<String> = None;
@@ -741,27 +814,17 @@ pub fn parse_transcript(
                 }
                 if !workflow_tasks.is_empty()
                     && let Some(content) = r.content.as_deref()
-                    && let Some(tid) = extract_system_message_task_id(content)
-                    && let Some(wf_cwd) = workflow_tasks.get(&tid).cloned()
+                    && let Some((tid, wf_cwd)) = extract_system_message_task_ids(content)
+                        .into_iter()
+                        .find_map(|tid| workflow_tasks.get(&tid).cloned().map(|cwd| (tid, cwd)))
                 {
                     push_workflow_children(&mut children, id, content, &wf_cwd);
-                    if let Some(sg) = sysgen {
-                        if let Some(step) = extract_truncated_step_output(content, id)
-                            && read_step_outputs.insert(step.clone())
-                            && let Some(out) = read_lossy_if_exists(
-                                &sg.join("steps").join(&step).join("output.txt"),
-                            )
-                        {
-                            push_workflow_children(&mut children, id, &out, &wf_cwd);
-                        }
-                        if let Some(log_name) = extract_task_log_filename(content, id)
-                            && read_task_logs.insert(log_name.clone())
-                            && let Some(log_text) =
-                                read_lossy_if_exists(&sg.join("tasks").join(&log_name))
-                        {
-                            push_workflow_children(&mut children, id, &log_text, &wf_cwd);
-                        }
-                    }
+                    wf_companions.ingest_step_output(content, &wf_cwd, &mut children);
+                    wf_companions.ingest_task_log(
+                        task_log_filename(&tid, "", id),
+                        &wf_cwd,
+                        &mut children,
+                    );
                 }
             }
             "PLANNER_RESPONSE" => {
@@ -923,37 +986,20 @@ pub fn parse_transcript(
                         );
                     } else if pc.name == "run_workflow" {
                         push_workflow_children(&mut children, id, body, &pc.workflow_cwd);
-                        if let Some(sg) = sysgen
-                            && let Some(step) = extract_truncated_step_output(body, id)
-                            && read_step_outputs.insert(step.clone())
-                            && let Some(out) = read_lossy_if_exists(
-                                &sg.join("steps").join(&step).join("output.txt"),
-                            )
-                        {
-                            push_workflow_children(&mut children, id, &out, &pc.workflow_cwd);
-                        }
+                        wf_companions.ingest_step_output(body, &pc.workflow_cwd, &mut children);
                         if let Some(task_id) = extract_background_task_id(body) {
                             workflow_tasks.insert(task_id.clone(), pc.workflow_cwd.clone());
-                            if let Some(sg) = sysgen
-                                && let Some(log_name) = task_log_filename(&task_id, body, id)
-                                && read_task_logs.insert(log_name.clone())
-                                && let Some(log_text) =
-                                    read_lossy_if_exists(&sg.join("tasks").join(&log_name))
-                            {
-                                push_workflow_children(
-                                    &mut children,
-                                    id,
-                                    &log_text,
-                                    &pc.workflow_cwd,
-                                );
-                            }
-                        } else if let Some(sg) = sysgen
-                            && let Some(log_name) = extract_task_log_filename(body, id)
-                            && read_task_logs.insert(log_name.clone())
-                            && let Some(log_text) =
-                                read_lossy_if_exists(&sg.join("tasks").join(&log_name))
-                        {
-                            push_workflow_children(&mut children, id, &log_text, &pc.workflow_cwd);
+                            wf_companions.ingest_task_log(
+                                task_log_filename(&task_id, body, id),
+                                &pc.workflow_cwd,
+                                &mut children,
+                            );
+                        } else {
+                            wf_companions.ingest_task_log(
+                                extract_task_log_filename(body, id),
+                                &pc.workflow_cwd,
+                                &mut children,
+                            );
                         }
                     }
                 }
@@ -1820,7 +1866,7 @@ Workflow \"SMH\" completed.
 Logs:
 - [phase] Scouts
 - [agent:self] ETF Scout (NVDA): done (6e775c14-f86c-4718-a787-d4330a204e73): see (99999999-9999-9999-9999-999999999999)
-- [agent:self] Review (11111111-1111-1111-1111-111111111111): done, turn 2 (f2e5c2da-1858-4044-b413-c4987bae91a1): {\"ok\":true}
+- [agent:self] Review: PR (11111111-1111-1111-1111-111111111111): done, turn 2 (f2e5c2da-1858-4044-b413-c4987bae91a1): {\"ok\":true}
 - [agent:research] 日本語ロール (テスト): error (e1ec2574-e7ce-4a20-872e-6a0f35032f3c): missing
 - [agent:self] Running scout: running (22244c5c-5d60-4006-b16f-320df22a6658)
 Output:
@@ -1847,6 +1893,13 @@ Output:
                 ),
             ]
         );
+        // Output: stops parsing even when no Logs: header precedes it.
+        assert!(
+            extract_workflow_children(
+                "Workflow \"Empty\" completed.\nOutput:\n- [agent:self] Fake: done (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee): nope\n"
+            )
+            .is_empty()
+        );
 
         let conv = "a9c2b776-74ff-45e4-b646-84ae2648c45a";
         let bg = format!(
@@ -1859,7 +1912,7 @@ Output:
             task_log_filename(&tid, &bg, conv).as_deref(),
             Some("task-102.log")
         );
-        // Reject path traversal and foreign conversation paths.
+        // Reject path traversal, foreign conversation paths, and paths inside Output:.
         assert_eq!(
             extract_task_log_filename(
                 &format!(
@@ -1870,19 +1923,38 @@ Output:
             None
         );
         assert_eq!(
+            extract_task_log_filename(
+                &format!(
+                    "Workflow done.\nOutput:\nTask logs are available at: file:///x/brain/{conv}/.system_generated/tasks/task-999.log"
+                ),
+                conv
+            ),
+            None
+        );
+        assert_eq!(
             extract_truncated_step_output(
-                &format!("file:///x/brain/other-conv/.system_generated/steps/146/output.txt and file:///x/brain/{conv}/.system_generated/steps/146/output.txt"),
+                &format!(
+                    "The tool's output was truncated due to being too long. You can find the full output in a file at file:///x/brain/other-conv/.system_generated/steps/99/output.txt and file:///x/brain/{conv}/.system_generated/steps/146/output.txt."
+                ),
                 conv
             )
             .as_deref(),
             Some("146")
         );
         assert_eq!(
-            extract_system_message_task_id(&format!(
-                "[Message] timestamp=2026-12-18T19:43:56Z sender={conv}/task-146 priority=HIGH"
-            ))
-            .as_deref(),
-            Some(format!("{conv}/task-146").as_str())
+            extract_truncated_step_output(
+                &format!(
+                    "Workflow done.\nOutput:\nYou can find the full output in a file at file:///x/brain/{conv}/.system_generated/steps/99/output.txt"
+                ),
+                conv
+            ),
+            None
+        );
+        assert_eq!(
+            extract_system_message_task_ids(&format!(
+                "[Message] timestamp=2026-12-18T19:43:56Z sender=system content=Task id \"{conv}/task-146\" finished\nOutput:\nsender=bogus"
+            )),
+            vec!["system".to_string(), format!("{conv}/task-146")]
         );
     }
 
@@ -1935,7 +2007,7 @@ Output:
                 r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-18T19:22:02Z","content":"Created At: 2026-12-18T19:22:02Z\nTool is running as a background task with task id: {conv}/task-215\nTask logs are available at: file:///ignored/{conv}/.system_generated/tasks/task-215.log"}}"#
             ),
             format!(
-                r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:25:00Z","content":"[Message] sender={conv}/task-102 content=Task id \"{conv}/task-102\" finished: file:///ignored/{conv}/.system_generated/steps/102/output.txt"}}"#
+                r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:25:00Z","content":"[Message] sender=system content=Task id \"{conv}/task-102\" finished with result:\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///ignored/{conv}/.system_generated/steps/102/output.txt."}}"#
             ),
             format!(
                 r#"{{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:25:01Z","content":"[Message] sender={conv}/task-215 content=Logs:\n- [agent:self] Bogus: done ({ignored}): nope"}}"#

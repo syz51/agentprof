@@ -34,6 +34,23 @@ pub fn within(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+/// True when `s` is a canonical 36-character ASCII hex UUID (`8-4-4-4-12`).
+pub fn is_uuid_like(s: &str) -> bool {
+    is_uuid_bytes(s.as_bytes())
+}
+
+/// Byte-slice form of [`is_uuid_like`], safe before UTF-8 boundary slicing.
+pub fn is_uuid_bytes(b: &[u8]) -> bool {
+    b.len() == 36
+        && b[8] == b'-'
+        && b[13] == b'-'
+        && b[18] == b'-'
+        && b[23] == b'-'
+        && b.iter()
+            .enumerate()
+            .all(|(i, c)| matches!(i, 8 | 13 | 18 | 23) || c.is_ascii_hexdigit())
+}
+
 /// Normalises a project path: strips trailing slashes.
 pub fn normalise_root(p: &str) -> String {
     let t = p.trim_end_matches('/');

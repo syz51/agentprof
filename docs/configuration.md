@@ -115,7 +115,7 @@ A session is in scope when one of these holds. `match_basis` records the first t
 |---|---|
 | `cwd` | The recorded working directory is the project root or below it. For Claude, a transcript must contain `"cwd":"<root>` followed by `"` or `/`. For Codex, `threads.cwd` must be within the root. |
 | `t3-link` | A thread of the T3 project links to the session. |
-| `parent` | Its parent session is in scope. This covers Claude subagent files, Codex spawned threads and Antigravity `invoke_subagent` child conversations. |
+| `parent` | Its parent session is in scope. This covers Claude subagent files, Codex spawned threads and Antigravity `invoke_subagent` and `run_workflow` child conversations. |
 | `t3-project` | T3 threads, which are selected by project id. |
 
 ## Pricing
