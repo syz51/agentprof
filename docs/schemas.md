@@ -10,7 +10,7 @@ One JSON object per line. The fields:
 | `source` | string | `claude`, `codex`, `antigravity` or `t3` |
 | `id` | string | Claude session id; a subagent is `<parent>/agent-<id>`. Codex thread id. Antigravity conversation UUID. T3 thread id. `source:id` is unique. |
 | `role` | string | `main` or `subagent` |
-| `spawn` | object or null | `mechanism`: `claude-task`, `codex-spawn`, `antigravity-subagent`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
+| `spawn` | object or null | `mechanism`: `claude-task`, `codex-spawn`, `antigravity-subagent`, `antigravity-workflow`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
 | `parent_id` | string or null | Parent session in the same source. |
 | `t3_thread_id`, `t3_link` | string or null | The T3 thread that links to this native session, and the link basis. |
 | `match_basis` | string | See [Selection](configuration.md#selection). |
@@ -115,7 +115,7 @@ When Codex records no tier, standard is assumed and a note says so.
 Each T3 thread is linked to the native sessions it drove. The link bases, from strongest to weakest:
 
 1. `thread-ref`: the provider thread reference (including Antigravity `nativeThreadRef.nativeId`).
-2. `agent-ref`: the provider-native subagent id. For Claude it comes from the thread id or the `forkedFrom` node of a `thread:subagent:<hash>` child thread (`node:provider:claudeAgent:native-item:task%3A<agent id>`). For Antigravity it comes from `:transcript:<uuid>` in the subagent thread's `orchestration_v2_projection_turn_items` (and parent transcripts' `invoke_subagent` `conversationId`s).
+2. `agent-ref`: the provider-native subagent id. For Claude it comes from the thread id or the `forkedFrom` node of a `thread:subagent:<hash>` child thread (`node:provider:claudeAgent:native-item:task%3A<agent id>`). For Antigravity it comes from `:transcript:<uuid>` in the subagent thread's `orchestration_v2_projection_turn_items` (and parent transcripts' `invoke_subagent` `conversationId`s and `run_workflow` task logs / outputs).
 3. `turn-ref`: provider turn ids matched against Codex turn ids or Claude message uuids.
 4. `turn-items`: an Antigravity thread whose `transcript.jsonl` was rotated off disk, reconstructed from T3 `orchestration_v2_projection_turn_items` (tools, commands, reads, archive lookups, compactions, errors and timing; token counts remain unknown).
 

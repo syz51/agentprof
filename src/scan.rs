@@ -1092,14 +1092,14 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                     existing.parent_id = Some(seed.id.clone());
                     existing.depth = child_depth;
                     existing.spawn = Some(Spawn {
-                        mechanism: "antigravity-subagent".into(),
+                        mechanism: child.mechanism,
                         agent_type: child
                             .agent_type
                             .or_else(|| existing.spawn.as_ref().and_then(|s| s.agent_type.clone())),
                         depth: Some(child_depth),
                     });
                     if existing.raw_cwd.is_none() {
-                        existing.raw_cwd = seed.raw_cwd.clone();
+                        existing.raw_cwd = child.raw_cwd.or_else(|| seed.raw_cwd.clone());
                     }
                     queue.push_back(existing);
                 } else {
@@ -1108,12 +1108,12 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                         role: "subagent".into(),
                         parent_id: Some(seed.id.clone()),
                         spawn: Some(Spawn {
-                            mechanism: "antigravity-subagent".into(),
+                            mechanism: child.mechanism,
                             agent_type: child.agent_type,
                             depth: Some(child_depth),
                         }),
                         match_basis: "parent".into(),
-                        raw_cwd: seed.raw_cwd.clone(),
+                        raw_cwd: child.raw_cwd.or_else(|| seed.raw_cwd.clone()),
                         title: None,
                         fallback_thread: None,
                         depth: child_depth,

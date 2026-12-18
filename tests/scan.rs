@@ -1809,3 +1809,284 @@ fn antigravity_transcripts_child_subagents_and_rotated_turn_items_fallback() {
         !md.contains(SECRET_PROMPT) && !md.contains(SECRET_OUTPUT) && !md.contains(SECRET_TITLE)
     );
 }
+
+#[test]
+fn antigravity_run_workflow_children_discovered_and_linked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let ag_dir = root.join("antigravity");
+    let brain = ag_dir.join("deadbeef/antigravity-acp/brain");
+    let write_file = |rel: &str, body: &str| {
+        let p = brain.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, body).unwrap();
+    };
+
+    let u_main = "a9c2b776-74ff-45e4-b646-84ae2648c45a";
+    let u_killed = "e1ec2574-e7ce-4a20-872e-6a0f35032f3c";
+    let u_scout = "6e775c14-f86c-4718-a787-d4330a204e73";
+    let u_referee = "f2e5c2da-1858-4044-b413-c4987bae91a1";
+    let u_inline = "12345678-1234-1234-1234-1234567890ab";
+    let u_nested = "99999999-8888-7777-6666-555555555555";
+    let u_fake_output = "aaaaaaaa-0000-0000-0000-000000000001";
+    let u_unrelated = "bbbbbbbb-0000-0000-0000-000000000002";
+
+    // Parent transcript:
+    // - background run_workflow task-102 (failed/killed scout in task-102.log)
+    // - background run_workflow task-146 (task-146.log has scout, steps/146/output.txt has multi-turn referee)
+    // - inline synchronous run_workflow (Logs: has u_inline; Output: has bogus line for u_fake_output)
+    // - read_file mentioning u_unrelated (must NOT inject a child)
+    let main_tr = [
+        format!(
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T19:20:00Z","content":"{SECRET_PROMPT}"}}"#
+        ),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:22:00Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":5000,"output_tokens":100,"tool_calls":[{"name":"run_workflow","args":{"Cwd":"\"/work/proj\"","Description":"\"Attempt 1\""}},{"name":"read_file","args":{"Path":"\"/work/proj/notes.txt\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-18T19:22:03Z","content":"Created At: 2026-12-18T19:22:03Z\nTool is running as a background task with task id: {u_main}/task-102\nTask Description: Attempt 1\nTask logs are available at: file:///ignored/brain/{u_main}/.system_generated/tasks/task-102.log"}}"#
+        ),
+        format!(
+            r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-18T19:22:04Z","content":"Created At: 2026-12-18T19:22:03Z\nCompleted At: 2026-12-18T19:22:04Z\n- [agent:self] Unrelated: done ({u_unrelated}): {SECRET_OUTPUT}"}}"#
+        ),
+        r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:31:50Z","model":"gemini-4-neon-high","input_tokens":1200,"cache_read_tokens":6000,"output_tokens":120,"tool_calls":[{"name":"run_workflow","args":{"Cwd":"\"/work/proj\"","Description":"\"Attempt 2\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":5,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-18T19:31:54Z","content":"Created At: 2026-12-18T19:31:54Z\nTool is running as a background task with task id: {u_main}/task-146\nTask Description: Attempt 2\nTask logs are available at: file:///ignored/brain/{u_main}/.system_generated/tasks/task-146.log"}}"#
+        ),
+        format!(
+            r#"{{"step_index":6,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:43:56Z","content":"[Message] timestamp=2026-12-18T19:43:56Z sender={u_main}/task-146 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{u_main}/task-146\" finished with result:\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///ignored/brain/{u_main}/.system_generated/steps/146/output.txt."}}"#
+        ),
+        r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:44:00Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":7000,"output_tokens":80,"tool_calls":[{"name":"run_workflow","args":{"Description":"\"Quick inline\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":8,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-18T19:44:05Z","content":"Created At: 2026-12-18T19:44:00Z\nCompleted At: 2026-12-18T19:44:05Z\nDuration: 5s\nWorkflow \"Quick inline\" completed.\nLogs:\n- [agent:research] Quick check (SMH): done ({u_inline}): ok\nOutput:\n- [agent:self] Fake in output: done ({u_fake_output}): nope\n"}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    write_file(
+        &format!("{u_main}/.system_generated/logs/transcript.jsonl"),
+        &main_tr,
+    );
+
+    // task-102.log: killed attempt-1 scout.
+    write_file(
+        &format!("{u_main}/.system_generated/tasks/task-102.log"),
+        &format!(
+            "- [phase] Flagged Scouts\n- [agent:self] ETF Scout SMH->MU: error ({u_killed}): agent \"{u_killed}\": the agent's trajectory was not found\n"
+        ),
+    );
+    // task-146.log has the scout; steps/146/output.txt also includes the multi-turn referee.
+    write_file(
+        &format!("{u_main}/.system_generated/tasks/task-146.log"),
+        &format!(
+            "- [phase] Flagged Scouts\n- [agent:self] ETF Scout SMH->NVDA: done ({u_scout}): {{\"ok\":true}}\n"
+        ),
+    );
+    write_file(
+        &format!("{u_main}/.system_generated/steps/146/output.txt"),
+        &format!(
+            "Duration: 12m1s\nWorkflow \"Attempt 2\" completed.\nLogs:\n- [agent:self] ETF Scout SMH->NVDA: done ({u_scout}): {{\"ok\":true}}\n- [agent:self] ETF Blind Referee SMH: done, turn 2 ({u_referee}): {{\"verdict\":\"REVISE\"}}\nOutput:\n- [agent:self] Printed fake: done ({u_fake_output}): nope\n"
+        ),
+    );
+
+    // Child transcripts (workflow agents begin with USER_INPUT).
+    let killed_tr = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T19:22:04Z","content":"scout MU"}"#,
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:22:10Z","model":"gemini-4-neon-high","input_tokens":4000,"cache_read_tokens":20000,"output_tokens":500,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"false\""}}]}"#,
+        r#"{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-18T19:22:11Z","content":"Created At: 2026-12-18T19:22:10Z\nCompleted At: 2026-12-18T19:22:11Z\nCommand exited with code 1.\n\nerr"}"#,
+    ]
+    .join("\n")
+        + "\n";
+    write_file(
+        &format!("{u_killed}/.system_generated/logs/transcript.jsonl"),
+        &killed_tr,
+    );
+
+    // Scout child also spawns a nested invoke_subagent grandchild (depth 2).
+    let scout_tr = [
+        r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T19:31:55Z","content":"scout NVDA"}"#.to_string(),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:32:05Z","model":"gemini-4-neon-high","input_tokens":5000,"cache_read_tokens":30000,"output_tokens":700,"tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"\"self\"","Role":"\"Nested Helper\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-18T19:32:06Z","content":"Created At: 2026-12-18T19:32:05Z\nCompleted At: 2026-12-18T19:32:06Z\nCreated the following subagent:\n{{\"conversationId\": \"{u_nested}\"}}\n"}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    write_file(
+        &format!("{u_scout}/.system_generated/logs/transcript.jsonl"),
+        &scout_tr,
+    );
+
+    let simple_child = |start: &str, end: &str, inp: u64, cr: u64, out_t: u64| {
+        format!(
+            "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{start}\",\"content\":\"{SECRET_PROMPT}\"}}\n\
+             {{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{end}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":{inp},\"cache_read_tokens\":{cr},\"output_tokens\":{out_t},\"tool_calls\":[]}}\n"
+        )
+    };
+    write_file(
+        &format!("{u_referee}/.system_generated/logs/transcript.jsonl"),
+        &simple_child(
+            "2026-12-18T19:41:00Z",
+            "2026-12-18T19:43:55Z",
+            9000,
+            0,
+            1500,
+        ),
+    );
+    write_file(
+        &format!("{u_inline}/.system_generated/logs/transcript.jsonl"),
+        &simple_child(
+            "2026-12-18T19:44:01Z",
+            "2026-12-18T19:44:04Z",
+            800,
+            1000,
+            90,
+        ),
+    );
+    write_file(
+        &format!("{u_nested}/.system_generated/logs/transcript.jsonl"),
+        &simple_child("2026-12-18T19:32:06Z", "2026-12-18T19:32:20Z", 600, 500, 60),
+    );
+    // Unrelated / fake-output transcripts exist on disk in the same brain dir; neither may be emitted.
+    write_file(
+        &format!("{u_fake_output}/.system_generated/logs/transcript.jsonl"),
+        &simple_child("2026-12-18T19:00:00Z", "2026-12-18T19:00:10Z", 100, 0, 10),
+    );
+    write_file(
+        &format!("{u_unrelated}/.system_generated/logs/transcript.jsonl"),
+        &simple_child("2026-12-18T19:00:00Z", "2026-12-18T19:00:10Z", 100, 0, 10),
+    );
+
+    // T3 DB seeds only the parent thread T-main -> u_main.
+    let db = root.join("t3/statev2.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(
+        "create table projection_projects (project_id text, title text, workspace_root text, deleted_at text);
+         create table orchestration_v2_projection_threads (thread_id text, project_id text, title text, default_provider text,
+            created_at text, updated_at text, archived_at text, deleted_at text, payload_json text);
+         create table orchestration_v2_projection_runs (run_id text, thread_id text, ordinal integer, provider text, status text, payload_json text);
+         create table orchestration_v2_projection_provider_threads (provider_thread_id text, thread_id text, payload_json text);
+         create table orchestration_v2_projection_provider_turns (provider_turn_id text, thread_id text, payload_json text);
+         create table orchestration_v2_projection_turn_items (turn_item_id text primary key, thread_id text not null, run_id text, node_id text,
+            provider_thread_id text, provider_turn_id text, parent_item_id text, ordinal integer not null, type text not null,
+            status text not null, updated_at text not null, payload_json text not null);
+         insert into projection_projects values ('p1', 'Proj', '/work/proj', null);",
+    )
+    .unwrap();
+    c.execute(
+        "insert into orchestration_v2_projection_threads values ('T-main', 'p1', ?1, 'antigravity', '2026-12-18T19:20:00Z', '2026-12-18T19:45:00Z', null, null, '{}')",
+        params![SECRET_TITLE],
+    )
+    .unwrap();
+    c.execute(
+        "insert into orchestration_v2_projection_provider_threads values ('pt-1', 'T-main', ?1)",
+        params![format!(
+            r#"{{"nativeThreadRef":{{"driver":"antigravity","nativeId":"{u_main}","strength":"strong"}}}}"#
+        )],
+    )
+    .unwrap();
+    c.execute(
+        "insert into orchestration_v2_projection_runs values ('run:T-main:1', 'T-main', 1, 'antigravity', 'completed', ?1)",
+        params![r#"{"modelSelection":{"model":"gemini-4-neon"},"startedAt":"2026-12-18T19:20:00Z","completedAt":"2026-12-18T19:45:00Z"}"#],
+    )
+    .unwrap();
+    drop(c);
+
+    let out = root.join("out");
+    let res = scan(
+        root,
+        &[
+            "--project",
+            "/work/proj",
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            db.to_str().unwrap(),
+            "--antigravity-dir",
+            ag_dir.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    let ag_ids: Vec<&str> = rows
+        .iter()
+        .filter(|s| s["source"] == "antigravity")
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ag_ids.len(),
+        6,
+        "unexpected antigravity sessions: {ag_ids:?}"
+    );
+    assert!(!ag_ids.contains(&u_fake_output));
+    assert!(!ag_ids.contains(&u_unrelated));
+
+    // Killed attempt-1 scout: tokens, tool error, role, parent_id, mechanism.
+    let s_killed = session(&rows, &format!("antigravity:{u_killed}"));
+    assert_eq!(s_killed["role"], "subagent");
+    assert_eq!(s_killed["parent_id"], u_main);
+    assert_eq!(s_killed["match_basis"], "parent");
+    assert_eq!(s_killed["cwd"], "/work/proj");
+    assert_eq!(s_killed["spawn"]["mechanism"], "antigravity-workflow");
+    assert_eq!(s_killed["spawn"]["agent_type"], "self");
+    assert_eq!(s_killed["spawn"]["depth"], 1);
+    assert_eq!(s_killed["total"]["requests"], 1);
+    assert_eq!(s_killed["total"]["tokens"]["input"], 4000);
+    assert_eq!(s_killed["total"]["tokens"]["cache_read"], 20_000);
+    assert_eq!(s_killed["total"]["tokens"]["output"], 500);
+    assert_eq!(s_killed["tools"]["run_command"]["calls"], 1);
+    assert_eq!(s_killed["tools"]["run_command"]["errors"], 1);
+
+    // Succeeded scout + its nested invoke_subagent grandchild.
+    let s_scout = session(&rows, &format!("antigravity:{u_scout}"));
+    assert_eq!(s_scout["role"], "subagent");
+    assert_eq!(s_scout["parent_id"], u_main);
+    assert_eq!(s_scout["spawn"]["mechanism"], "antigravity-workflow");
+    assert_eq!(s_scout["spawn"]["depth"], 1);
+    assert_eq!(s_scout["total"]["tokens"]["input"], 5000);
+
+    let s_nested = session(&rows, &format!("antigravity:{u_nested}"));
+    assert_eq!(s_nested["role"], "subagent");
+    assert_eq!(s_nested["parent_id"], u_scout);
+    assert_eq!(s_nested["spawn"]["mechanism"], "antigravity-subagent");
+    assert_eq!(s_nested["spawn"]["agent_type"], "self");
+    assert_eq!(s_nested["spawn"]["depth"], 2);
+
+    // Multi-turn referee discovered from steps/146/output.txt via SYSTEM_MESSAGE completion.
+    let s_ref = session(&rows, &format!("antigravity:{u_referee}"));
+    assert_eq!(s_ref["role"], "subagent");
+    assert_eq!(s_ref["parent_id"], u_main);
+    assert_eq!(s_ref["spawn"]["mechanism"], "antigravity-workflow");
+    assert_eq!(s_ref["spawn"]["agent_type"], "self");
+    assert_eq!(s_ref["total"]["tokens"]["input"], 9000);
+    assert_eq!(s_ref["total"]["tokens"]["output"], 1500);
+
+    // Inline synchronous run_workflow child.
+    let s_inline = session(&rows, &format!("antigravity:{u_inline}"));
+    assert_eq!(s_inline["role"], "subagent");
+    assert_eq!(s_inline["parent_id"], u_main);
+    assert_eq!(s_inline["spawn"]["mechanism"], "antigravity-workflow");
+    assert_eq!(s_inline["spawn"]["agent_type"], "research");
+    assert_eq!(s_inline["cwd"], "/work/proj");
+    assert_eq!(s_inline["total"]["tokens"]["input"], 800);
+
+    // Coverage and privacy.
+    let sj = scan_json(&out);
+    assert_eq!(sj["coverage"]["antigravity"]["main_sessions"], 1);
+    assert_eq!(sj["coverage"]["antigravity"]["subagent_sessions"], 5);
+    for name in ["sessions.jsonl", "findings.jsonl", "scan.json"] {
+        let text = std::fs::read_to_string(out.join(name)).unwrap();
+        for secret in [SECRET_PROMPT, SECRET_OUTPUT, SECRET_TITLE] {
+            assert!(!text.contains(secret), "{name} leaks {secret}");
+        }
+    }
+}

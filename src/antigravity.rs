@@ -1,9 +1,10 @@
 //! Antigravity / Gemini 4 Neon transcripts:
 //! `<antigravity-dir>/<hash>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`,
-//! child subagent transcripts referenced by `invoke_subagent` `conversationId`s,
-//! and rotated-log reconstruction from T3 `orchestration_v2_projection_turn_items`.
+//! child transcripts referenced by `invoke_subagent` `conversationId`s and
+//! `run_workflow` task logs / outputs, and rotated-log reconstruction from T3
+//! `orchestration_v2_projection_turn_items`.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
@@ -115,11 +116,13 @@ pub struct Meta {
     pub title: Option<String>,
 }
 
-/// Child conversation spawned by an `invoke_subagent` tool call.
+/// Child conversation spawned by an `invoke_subagent` or `run_workflow` tool call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChildSpawn {
     pub conversation_id: String,
+    pub mechanism: String,
     pub agent_type: Option<String>,
+    pub raw_cwd: Option<String>,
 }
 
 pub struct Parsed {
@@ -157,6 +160,7 @@ struct PendingCall {
     read: bool,
     query: bool,
     subagent_type: Option<String>,
+    workflow_cwd: Option<String>,
 }
 
 /// Splits an optional trailing reasoning-effort suffix (`-minimal`, `-low`,
@@ -271,6 +275,247 @@ pub fn extract_subagent_conversation_id(content: &str) -> Option<String> {
         Some(id.to_string())
     } else {
         None
+    }
+}
+
+fn is_uuid_bytes(b: &[u8]) -> bool {
+    if b.len() != 36 {
+        return false;
+    }
+    for (i, &c) in b.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if c != b'-' {
+                return false;
+            }
+        } else if !c.is_ascii_hexdigit() {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_safe_task_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_safe_log_filename(s: &str) -> bool {
+    s.strip_suffix(".log").is_some_and(is_safe_task_name)
+}
+
+fn is_valid_task_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'/'))
+}
+
+fn preceding_path_segment(prefix: &str) -> &str {
+    let trimmed = prefix.trim_end_matches('/');
+    trimmed
+        .rsplit_once(['/', '\\'])
+        .map_or(trimmed, |(_, seg)| seg)
+}
+
+/// Extracts `(conversation_id, agent_type)` pairs from `run_workflow` logs or
+/// result text (`- [agent:<type>] <role>: <status> (<uuid>)[: <result>]`).
+/// Stops at a top-level `Output:` header once a `Logs:` header has been seen,
+/// so script stdout cannot inject fake child agents.
+pub fn extract_workflow_children(text: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut in_logs = false;
+    for line in text.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end == "Logs:" {
+            in_logs = true;
+            continue;
+        }
+        if in_logs && trimmed_end == "Output:" {
+            break;
+        }
+        let trimmed = line.trim_start();
+        let Some(after) = trimmed.strip_prefix("- [agent:") else {
+            continue;
+        };
+        let Some((raw_type, rest)) = after.split_once(']') else {
+            continue;
+        };
+        let agent_type = (!raw_type.is_empty()
+            && raw_type
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/')))
+        .then(|| raw_type.to_string());
+        let bytes = rest.as_bytes();
+        let mut offset = 0;
+        while let Some(rel) = rest[offset..].find(" (") {
+            let open = offset + rel;
+            let uuid_start = open + 2;
+            let uuid_end = uuid_start + 36;
+            if uuid_end < bytes.len()
+                && bytes[uuid_end] == b')'
+                && rest[..open].contains(": ")
+                && is_uuid_bytes(&bytes[uuid_start..uuid_end])
+                && bytes
+                    .get(uuid_end + 1)
+                    .is_none_or(|&b| b == b':' || b.is_ascii_whitespace())
+            {
+                // All 36 bytes are ASCII hex/hyphens, so uuid_start..uuid_end is valid UTF-8.
+                out.push((rest[uuid_start..uuid_end].to_string(), agent_type));
+                break;
+            }
+            offset = open + 2;
+        }
+    }
+    out
+}
+
+/// Extracts the task id from a backgrounded tool result
+/// (`Tool is running as a background task with task id: <conv>/task-<n>`).
+pub fn extract_background_task_id(body: &str) -> Option<String> {
+    for line in body.lines() {
+        if let Some(rest) = line
+            .trim_start()
+            .strip_prefix("Tool is running as a background task with task id:")
+        {
+            let tid = rest.trim();
+            if is_valid_task_id(tid) {
+                return Some(tid.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extracts a safe `.log` filename under `<conv_id>/.system_generated/tasks/`
+/// from a background task result or notification line.
+fn extract_task_log_filename(body: &str, conv_id: &str) -> Option<String> {
+    const NEEDLE: &str = "/.system_generated/tasks/";
+    for line in body.lines() {
+        let trimmed = line.trim_start();
+        if !(trimmed.starts_with("Task logs are available at:") || trimmed.starts_with("Log:")) {
+            continue;
+        }
+        let mut start = 0;
+        while let Some(rel) = trimmed[start..].find(NEEDLE) {
+            let idx = start + rel;
+            if preceding_path_segment(&trimmed[..idx]) == conv_id {
+                let tail = &trimmed[idx + NEEDLE.len()..];
+                let name = tail
+                    .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>'))
+                    .next()
+                    .unwrap_or("")
+                    .trim_end_matches('.');
+                if is_safe_log_filename(name) {
+                    return Some(name.to_string());
+                }
+            }
+            start = idx + NEEDLE.len();
+        }
+    }
+    None
+}
+
+fn task_log_filename(task_id: &str, body: &str, conv_id: &str) -> Option<String> {
+    if let Some((prefix, name)) = task_id.split_once('/') {
+        if prefix == conv_id && is_safe_task_name(name) {
+            return Some(format!("{name}.log"));
+        }
+    } else if is_safe_task_name(task_id) {
+        return Some(format!("{task_id}.log"));
+    }
+    extract_task_log_filename(body, conv_id)
+}
+
+/// Extracts `<step>` from `<conv_id>/.system_generated/steps/<step>/output.txt`.
+pub fn extract_truncated_step_output(body: &str, conv_id: &str) -> Option<String> {
+    const NEEDLE: &str = "/.system_generated/steps/";
+    const SUFFIX: &str = "/output.txt";
+    let mut start = 0;
+    while let Some(rel) = body[start..].find(NEEDLE) {
+        let idx = start + rel;
+        if preceding_path_segment(&body[..idx]) == conv_id {
+            let tail = &body[idx + NEEDLE.len()..];
+            if let Some((step, _)) = tail.split_once(SUFFIX)
+                && !step.is_empty()
+                && step.bytes().all(|b| b.is_ascii_digit())
+            {
+                return Some(step.to_string());
+            }
+        }
+        start = idx + NEEDLE.len();
+    }
+    None
+}
+
+/// Extracts the task id from a background-task completion/failure `SYSTEM_MESSAGE`.
+pub fn extract_system_message_task_id(content: &str) -> Option<String> {
+    if let Some(idx) = content.find("sender=") {
+        let tail = &content[idx + "sender=".len()..];
+        let tok = tail.split_whitespace().next().unwrap_or("");
+        if is_valid_task_id(tok) {
+            return Some(tok.to_string());
+        }
+    }
+    if let Some(idx) = content.find("Task id \"") {
+        let tail = &content[idx + "Task id \"".len()..];
+        if let Some((tok, _)) = tail.split_once('"')
+            && is_valid_task_id(tok)
+        {
+            return Some(tok.to_string());
+        }
+    }
+    None
+}
+
+/// Returns `<brain>/<uuid>/.system_generated` when `transcript_path` is
+/// `.../.system_generated/logs/<file>`.
+fn sysgen_dir(transcript_path: &Path) -> Option<&Path> {
+    let logs = transcript_path.parent()?;
+    if logs.file_name().and_then(|n| n.to_str()) != Some("logs") {
+        return None;
+    }
+    let sysgen = logs.parent()?;
+    if sysgen.file_name().and_then(|n| n.to_str()) != Some(".system_generated") {
+        return None;
+    }
+    Some(sysgen)
+}
+
+fn read_lossy_if_exists(path: &Path) -> Option<String> {
+    std::fs::read(path)
+        .ok()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn push_child(children: &mut Vec<ChildSpawn>, parent_id: &str, child: ChildSpawn) {
+    if child.conversation_id == parent_id {
+        return;
+    }
+    if !children
+        .iter()
+        .any(|c| c.conversation_id == child.conversation_id)
+    {
+        children.push(child);
+    }
+}
+
+fn push_workflow_children(
+    children: &mut Vec<ChildSpawn>,
+    parent_id: &str,
+    text: &str,
+    workflow_cwd: &Option<String>,
+) {
+    for (cid, agent_type) in extract_workflow_children(text) {
+        push_child(
+            children,
+            parent_id,
+            ChildSpawn {
+                conversation_id: cid,
+                mechanism: "antigravity-workflow".into(),
+                agent_type,
+                raw_cwd: workflow_cwd.clone(),
+            },
+        );
     }
 }
 
@@ -425,6 +670,10 @@ pub fn parse_transcript(
 
     let mut pending: VecDeque<PendingCall> = VecDeque::new();
     let mut children: Vec<ChildSpawn> = Vec::new();
+    let mut workflow_tasks: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut read_task_logs: BTreeSet<String> = BTreeSet::new();
+    let mut read_step_outputs: BTreeSet<String> = BTreeSet::new();
+    let sysgen = sysgen_dir(path);
     let mut total = Acc::default();
     let mut has_requests = false;
     let mut last_model: Option<String> = None;
@@ -490,6 +739,30 @@ pub fn parse_transcript(
                     turn_start = Some(t);
                     turns += 1;
                 }
+                if !workflow_tasks.is_empty()
+                    && let Some(content) = r.content.as_deref()
+                    && let Some(tid) = extract_system_message_task_id(content)
+                    && let Some(wf_cwd) = workflow_tasks.get(&tid).cloned()
+                {
+                    push_workflow_children(&mut children, id, content, &wf_cwd);
+                    if let Some(sg) = sysgen {
+                        if let Some(step) = extract_truncated_step_output(content, id)
+                            && read_step_outputs.insert(step.clone())
+                            && let Some(out) = read_lossy_if_exists(
+                                &sg.join("steps").join(&step).join("output.txt"),
+                            )
+                        {
+                            push_workflow_children(&mut children, id, &out, &wf_cwd);
+                        }
+                        if let Some(log_name) = extract_task_log_filename(content, id)
+                            && read_task_logs.insert(log_name.clone())
+                            && let Some(log_text) =
+                                read_lossy_if_exists(&sg.join("tasks").join(&log_name))
+                        {
+                            push_workflow_children(&mut children, id, &log_text, &wf_cwd);
+                        }
+                    }
+                }
             }
             "PLANNER_RESPONSE" => {
                 if let Some(t) = ts {
@@ -543,6 +816,7 @@ pub fn parse_transcript(
                     let mut query = false;
                     let mut url = None;
                     let mut subagent_type = None;
+                    let mut workflow_cwd = None;
                     let read = match name.as_str() {
                         "read_file" | "view_file" => {
                             if let Some(p) = arg_str(args, &["Path", "AbsolutePath", "file_path"]) {
@@ -590,6 +864,10 @@ pub fn parse_transcript(
                             subagent_type = arg_str(args, &["TypeName", "Role"]);
                             false
                         }
+                        "run_workflow" => {
+                            workflow_cwd = arg_str(args, &["Cwd", "cwd"]).filter(|s| !s.is_empty());
+                            false
+                        }
                         _ => {
                             arch.tool(&name);
                             false
@@ -608,6 +886,7 @@ pub fn parse_transcript(
                         read,
                         query,
                         subagent_type,
+                        workflow_cwd,
                     });
                 }
             }
@@ -625,16 +904,58 @@ pub fn parse_transcript(
                     last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
                 let p = pending.pop_front();
-                // Extract child conversationId only from `invoke_subagent` results
-                // so unrelated read_file / run_command outputs cannot inject bogus children.
-                if p.as_ref().is_some_and(|pc| pc.name == "invoke_subagent")
-                    && let Some(cid) = extract_subagent_conversation_id(body)
-                    && !children.iter().any(|c| c.conversation_id == cid)
-                {
-                    children.push(ChildSpawn {
-                        conversation_id: cid,
-                        agent_type: p.as_ref().and_then(|pc| pc.subagent_type.clone()),
-                    });
+                // Extract child conversationIds only from `invoke_subagent` and
+                // `run_workflow` results so unrelated read_file / run_command
+                // outputs cannot inject bogus children.
+                if let Some(pc) = p.as_ref() {
+                    if pc.name == "invoke_subagent"
+                        && let Some(cid) = extract_subagent_conversation_id(body)
+                    {
+                        push_child(
+                            &mut children,
+                            id,
+                            ChildSpawn {
+                                conversation_id: cid,
+                                mechanism: "antigravity-subagent".into(),
+                                agent_type: pc.subagent_type.clone(),
+                                raw_cwd: None,
+                            },
+                        );
+                    } else if pc.name == "run_workflow" {
+                        push_workflow_children(&mut children, id, body, &pc.workflow_cwd);
+                        if let Some(sg) = sysgen
+                            && let Some(step) = extract_truncated_step_output(body, id)
+                            && read_step_outputs.insert(step.clone())
+                            && let Some(out) = read_lossy_if_exists(
+                                &sg.join("steps").join(&step).join("output.txt"),
+                            )
+                        {
+                            push_workflow_children(&mut children, id, &out, &pc.workflow_cwd);
+                        }
+                        if let Some(task_id) = extract_background_task_id(body) {
+                            workflow_tasks.insert(task_id.clone(), pc.workflow_cwd.clone());
+                            if let Some(sg) = sysgen
+                                && let Some(log_name) = task_log_filename(&task_id, body, id)
+                                && read_task_logs.insert(log_name.clone())
+                                && let Some(log_text) =
+                                    read_lossy_if_exists(&sg.join("tasks").join(&log_name))
+                            {
+                                push_workflow_children(
+                                    &mut children,
+                                    id,
+                                    &log_text,
+                                    &pc.workflow_cwd,
+                                );
+                            }
+                        } else if let Some(sg) = sysgen
+                            && let Some(log_name) = extract_task_log_filename(body, id)
+                            && read_task_logs.insert(log_name.clone())
+                            && let Some(log_text) =
+                                read_lossy_if_exists(&sg.join("tasks").join(&log_name))
+                        {
+                            push_workflow_children(&mut children, id, &log_text, &pc.workflow_cwd);
+                        }
+                    }
                 }
                 let Some(p) = p else {
                     orphan_results += 1;
@@ -1343,7 +1664,9 @@ mod tests {
             p.children,
             vec![ChildSpawn {
                 conversation_id: "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".into(),
+                mechanism: "antigravity-subagent".into(),
                 agent_type: Some("self".into()),
+                raw_cwd: None,
             }]
         );
     }
@@ -1486,6 +1809,161 @@ mod tests {
                 .get("11111111-1111-1111-1111-111111111111")
                 .map(PathBuf::as_path),
             Some(p1.as_path())
+        );
+    }
+
+    #[test]
+    fn workflow_log_and_task_id_extractors() {
+        let log = "\
+Duration: 12m1s
+Workflow \"SMH\" completed.
+Logs:
+- [phase] Scouts
+- [agent:self] ETF Scout (NVDA): done (6e775c14-f86c-4718-a787-d4330a204e73): see (99999999-9999-9999-9999-999999999999)
+- [agent:self] Review (11111111-1111-1111-1111-111111111111): done, turn 2 (f2e5c2da-1858-4044-b413-c4987bae91a1): {\"ok\":true}
+- [agent:research] 日本語ロール (テスト): error (e1ec2574-e7ce-4a20-872e-6a0f35032f3c): missing
+- [agent:self] Running scout: running (22244c5c-5d60-4006-b16f-320df22a6658)
+Output:
+- [agent:self] Fake stdout: done (aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee): nope
+";
+        assert_eq!(
+            extract_workflow_children(log),
+            vec![
+                (
+                    "6e775c14-f86c-4718-a787-d4330a204e73".into(),
+                    Some("self".into())
+                ),
+                (
+                    "f2e5c2da-1858-4044-b413-c4987bae91a1".into(),
+                    Some("self".into())
+                ),
+                (
+                    "e1ec2574-e7ce-4a20-872e-6a0f35032f3c".into(),
+                    Some("research".into())
+                ),
+                (
+                    "22244c5c-5d60-4006-b16f-320df22a6658".into(),
+                    Some("self".into())
+                ),
+            ]
+        );
+
+        let conv = "a9c2b776-74ff-45e4-b646-84ae2648c45a";
+        let bg = format!(
+            "Tool is running as a background task with task id: {conv}/task-102\n\
+             Task logs are available at: file:///x/brain/{conv}/.system_generated/tasks/task-102.log"
+        );
+        let tid = extract_background_task_id(&bg).unwrap();
+        assert_eq!(tid, format!("{conv}/task-102"));
+        assert_eq!(
+            task_log_filename(&tid, &bg, conv).as_deref(),
+            Some("task-102.log")
+        );
+        // Reject path traversal and foreign conversation paths.
+        assert_eq!(
+            extract_task_log_filename(
+                &format!(
+                    "Task logs are available at: file:///x/brain/{conv}/.system_generated/tasks/../../etc/passwd"
+                ),
+                conv
+            ),
+            None
+        );
+        assert_eq!(
+            extract_truncated_step_output(
+                &format!("file:///x/brain/other-conv/.system_generated/steps/146/output.txt and file:///x/brain/{conv}/.system_generated/steps/146/output.txt"),
+                conv
+            )
+            .as_deref(),
+            Some("146")
+        );
+        assert_eq!(
+            extract_system_message_task_id(&format!(
+                "[Message] timestamp=2026-12-18T19:43:56Z sender={conv}/task-146 priority=HIGH"
+            ))
+            .as_deref(),
+            Some(format!("{conv}/task-146").as_str())
+        );
+    }
+
+    #[test]
+    fn transcript_discovers_run_workflow_children_and_ignores_non_workflow_tasks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conv = "a9c2b776-74ff-45e4-b646-84ae2648c45a";
+        let brain_conv = tmp.path().join(conv);
+        let tr_path = brain_conv.join(".system_generated/logs/transcript.jsonl");
+        let task_wf = brain_conv.join(".system_generated/tasks/task-102.log");
+        let task_cmd = brain_conv.join(".system_generated/tasks/task-215.log");
+        let step_out = brain_conv.join(".system_generated/steps/102/output.txt");
+        std::fs::create_dir_all(tr_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(task_wf.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(step_out.parent().unwrap()).unwrap();
+
+        let child1 = "6e775c14-f86c-4718-a787-d4330a204e73";
+        let child2 = "f2e5c2da-1858-4044-b413-c4987bae91a1";
+        let ignored = "bbbbbbbb-cccc-dddd-eeee-ffffffffffff";
+        // Include a self-reference to `conv` to verify self-cycles are dropped.
+        std::fs::write(
+            &task_wf,
+            format!(
+                "- [agent:self] Self: done ({conv}): loop\n\
+                 - [agent:self] Scout 1: done ({child1}): ok\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &step_out,
+            format!(
+                "Logs:\n- [agent:self] Scout 1: done ({child1}): ok\n\
+                 - [agent:pro] Referee: done, turn 2 ({child2}): ok\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            &task_cmd,
+            format!("- [agent:self] Bogus from run_command: done ({ignored}): nope\n"),
+        )
+        .unwrap();
+
+        let text = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-18T19:20:00Z","content":"run"}"#.to_string(),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-18T19:22:00Z","model":"gemini-4-neon-high","input_tokens":100,"cache_read_tokens":0,"output_tokens":20,"tool_calls":[{"name":"run_workflow","args":{"Cwd":"\"/work/proj/sub\""}},{"name":"run_command","args":{"CommandLine":"\"echo hi\""}}]}"#.to_string(),
+            format!(
+                r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-18T19:22:01Z","content":"Created At: 2026-12-18T19:22:01Z\nTool is running as a background task with task id: {conv}/task-102\nTask logs are available at: file:///ignored/{conv}/.system_generated/tasks/task-102.log"}}"#
+            ),
+            format!(
+                r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-18T19:22:02Z","content":"Created At: 2026-12-18T19:22:02Z\nTool is running as a background task with task id: {conv}/task-215\nTask logs are available at: file:///ignored/{conv}/.system_generated/tasks/task-215.log"}}"#
+            ),
+            format!(
+                r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:25:00Z","content":"[Message] sender={conv}/task-102 content=Task id \"{conv}/task-102\" finished: file:///ignored/{conv}/.system_generated/steps/102/output.txt"}}"#
+            ),
+            format!(
+                r#"{{"step_index":5,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-18T19:25:01Z","content":"[Message] sender={conv}/task-215 content=Logs:\n- [agent:self] Bogus: done ({ignored}): nope"}}"#
+            ),
+        ]
+        .join("\n");
+
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        let p = parse_transcript(conv, &tr_path, &text, base_meta(), &cx, &mut stats);
+        assert_eq!(
+            p.children,
+            vec![
+                ChildSpawn {
+                    conversation_id: child1.into(),
+                    mechanism: "antigravity-workflow".into(),
+                    agent_type: Some("self".into()),
+                    raw_cwd: Some("/work/proj/sub".into()),
+                },
+                ChildSpawn {
+                    conversation_id: child2.into(),
+                    mechanism: "antigravity-workflow".into(),
+                    agent_type: Some("pro".into()),
+                    raw_cwd: Some("/work/proj/sub".into()),
+                },
+            ]
         );
     }
 }
