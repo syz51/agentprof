@@ -367,7 +367,7 @@ pub fn union_ms(mut v: Vec<(i64, i64)>) -> i64 {
 }
 
 fn ratio(a: u64, b: u64) -> Option<f64> {
-    (b > 0).then(|| a as f64 / b as f64)
+    (b > 0).then_some(a as f64 / b as f64)
 }
 
 #[derive(Serialize)]
