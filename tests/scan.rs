@@ -304,6 +304,11 @@ fn scan_and_report_end_to_end() {
     let bin = env!("CARGO_BIN_EXE_agentprof");
     let res = Command::new(bin)
         .current_dir(root)
+        .env("HOME", root.join(".fake-home"))
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .env_remove("BOARD_HOME")
+        .env_remove("T3CODE_HOME")
         .args([
             "scan",
             "--project",
@@ -515,6 +520,11 @@ fn titles_only_with_flag_and_usage_errors_exit_2() {
     let bin = env!("CARGO_BIN_EXE_agentprof");
     let res = Command::new(bin)
         .current_dir(root)
+        .env("HOME", root.join(".fake-home"))
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .env_remove("BOARD_HOME")
+        .env_remove("T3CODE_HOME")
         .args([
             "scan",
             "--project",
@@ -563,6 +573,11 @@ fn titles_only_with_flag_and_usage_errors_exit_2() {
 fn scan(root: &Path, args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_agentprof"))
         .current_dir(root)
+        .env("HOME", root.join(".fake-home"))
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .env_remove("BOARD_HOME")
+        .env_remove("T3CODE_HOME")
         .arg("scan")
         .args(args)
         .args(["--timezone", "UTC", "--billing-log", "/nonexistent/c.jsonl"])
@@ -2089,4 +2104,689 @@ fn antigravity_run_workflow_children_discovered_and_linked() {
             assert!(!text.contains(secret), "{name} leaks {secret}");
         }
     }
+}
+
+fn write_summaries_db(db_path: &Path, rows: &[(&str, &str, &str, &str, i64)]) {
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let c = Connection::open(db_path).unwrap();
+    c.execute_batch(
+        "CREATE TABLE IF NOT EXISTS conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_uris TEXT,
+            parent_conversation_id TEXT,
+            nesting_depth INTEGER
+        );",
+    )
+    .unwrap();
+    for (id, title, uris, parent, depth) in rows {
+        c.execute(
+            "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, title, uris, parent, depth],
+        )
+        .unwrap();
+    }
+}
+
+fn minimal_ag_tr(start: &str, end: &str, inp: u64, out: u64, prompt: &str) -> String {
+    format!(
+        "{{\"step_index\":0,\"source\":\"USER_EXPLICIT\",\"type\":\"USER_INPUT\",\"status\":\"DONE\",\"created_at\":\"{start}\",\"content\":\"{prompt}\"}}\n\
+         {{\"step_index\":1,\"source\":\"MODEL\",\"type\":\"PLANNER_RESPONSE\",\"status\":\"DONE\",\"created_at\":\"{end}\",\"model\":\"gemini-4-neon-high\",\"input_tokens\":{inp},\"cache_read_tokens\":0,\"output_tokens\":{out},\"tool_calls\":[]}}\n"
+    )
+}
+
+fn minimal_acp_tr(run_id: &str, sid: &str, cwd: &str, inp: u64, out: u64) -> String {
+    [
+        format!(
+            r#"{{"at":"2026-12-25T10:00:00Z","dir":"client","payload":{{"id":1,"jsonrpc":"2.0","method":"initialize","params":{{}}}},"run_id":"{run_id}","session_id":null}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:01Z","dir":"client","payload":{{"id":2,"jsonrpc":"2.0","method":"session/new","params":{{"cwd":"{cwd}","model":"gemini-4-neon","options":{{"thought_level":"low"}}}}}},"run_id":"{run_id}","session_id":null}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:02Z","dir":"agent","payload":{{"id":2,"jsonrpc":"2.0","result":{{"sessionId":"{sid}"}}}},"run_id":"{run_id}","session_id":null}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:03Z","dir":"client","payload":{{"id":3,"jsonrpc":"2.0","method":"session/prompt","params":{{"prompt":[{{"text":"{SECRET_PROMPT}","type":"text"}}],"sessionId":"{sid}"}}}},"run_id":"{run_id}","session_id":"{sid}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:04Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"session_info_update","title":"{SECRET_TITLE}"}}}}}},"run_id":"{run_id}","session_id":"{sid}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:05Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","args":{{"CommandLine":"echo ok"}}}}}}}},"run_id":"{run_id}","session_id":"{sid}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:06Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","status":"completed","content":[{{"content":{{"text":"Command exited with code 0.\n{SECRET_OUTPUT}"}}}}]}}}}}},"run_id":"{run_id}","session_id":"{sid}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:00:10Z","dir":"agent","payload":{{"id":3,"jsonrpc":"2.0","result":{{"stopReason":"end_turn","usage":{{"cachedReadTokens":500,"cachedWriteTokens":0,"inputTokens":{inp},"outputTokens":{out},"thoughtTokens":10,"totalTokens":{}}}}}}},"run_id":"{run_id}","session_id":"{sid}"}}"#,
+            inp + out + 500
+        ),
+    ]
+    .join("\n")
+        + "\n"
+}
+
+#[test]
+fn cockpit_paths_discovers_core_acp_orca_and_future_cockpits_without_t3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let board_home = home.join("custom-board");
+
+    // Create a main git repository so agent-board worktree slug matching is also exercised.
+    let proj = home.join("repo");
+    std::fs::create_dir_all(proj.join(".git")).unwrap();
+    std::fs::write(
+        proj.join(".git/config"),
+        "[remote \"origin\"]\n\turl = git@github.com:syz51/sovereign-demo.git\n",
+    )
+    .unwrap();
+    let proj_str = proj.to_string_lossy().to_string();
+
+    let u_cli = "11111111-aaaa-1111-1111-111111111111";
+    let u_dedup = "22222222-bbbb-2222-2222-222222222222";
+    let u_acp_only = "33333333-cccc-3333-3333-333333333333";
+    let u_orca = "44444444-dddd-4444-4444-444444444444";
+    let u_herdr = "55555555-eeee-5555-5555-555555555555";
+    let u_disabled = "66666666-ffff-6666-6666-666666666666";
+    let u_other = "77777777-0000-7777-7777-777777777777";
+
+    // 1. Standalone ~/.gemini/antigravity-cli/brain (with conversation_summaries.db).
+    let cli_brain = home.join(".gemini/antigravity-cli/brain");
+    for (id, inp, out) in [
+        (u_cli, 1000, 100),
+        (u_dedup, 2500, 250),
+        (u_other, 9999, 999),
+    ] {
+        let p = cli_brain.join(format!("{id}/.system_generated/logs/transcript.jsonl"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(
+            &p,
+            minimal_ag_tr(
+                "2026-12-25T09:00:00Z",
+                "2026-12-25T09:00:10Z",
+                inp,
+                out,
+                SECRET_PROMPT,
+            ),
+        )
+        .unwrap();
+    }
+    write_summaries_db(
+        &home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+        &[
+            (
+                u_cli,
+                SECRET_TITLE,
+                &format!(r#"["file://{proj_str}"]"#),
+                "",
+                0,
+            ),
+            (
+                u_dedup,
+                SECRET_TITLE,
+                &format!(
+                    r#"["file://{}/worktrees/github.com-syz51-sovereign-demo/run-dedup"]"#,
+                    board_home.display()
+                ),
+                "",
+                0,
+            ),
+            (u_other, "Other", r#"["file:///work/unrelated"]"#, "", 0),
+        ],
+    );
+
+    // 2. Headless agent-board ACP transcripts under $BOARD_HOME/state/transcripts:
+    //    - run-dedup links to u_dedup (already on disk in cli_brain -> must NOT double count;
+    //      uses native transcript tokens 2500 instead of ACP tokens 9999).
+    //    - run-acp-only links to u_acp_only (NOT in cli_brain -> parsed directly via ACP parser;
+    //      matched via deleted worktree slug github.com-syz51-sovereign-demo).
+    let ab_dir = board_home.join("state/transcripts");
+    std::fs::create_dir_all(&ab_dir).unwrap();
+    let wt_cwd_1 = format!(
+        "{}/worktrees/github.com-syz51-sovereign-demo/run-dedup",
+        board_home.display()
+    );
+    let wt_cwd_2 = format!(
+        "{}/worktrees/github.com-syz51-sovereign-demo/run-acp-only",
+        board_home.display()
+    );
+    std::fs::write(
+        ab_dir.join("run-dedup.jsonl"),
+        minimal_acp_tr("run-dedup", u_dedup, &wt_cwd_1, 9999, 999),
+    )
+    .unwrap();
+    std::fs::write(
+        ab_dir.join("run-acp-only.jsonl"),
+        minimal_acp_tr("run-acp-only", u_acp_only, &wt_cwd_2, 4000, 400),
+    )
+    .unwrap();
+
+    // 3. Orca agy-sessions layout under ~/Library/Application Support/orca/agy-sessions/<hash>/brain.
+    let orca_hash = home.join("Library/Application Support/orca/agy-sessions/deadbeef");
+    let orca_tr = orca_hash.join(format!(
+        "brain/{u_orca}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(orca_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &orca_tr,
+        minimal_ag_tr(
+            "2026-12-25T11:00:00Z",
+            "2026-12-25T11:00:05Z",
+            3000,
+            300,
+            SECRET_PROMPT,
+        ),
+    )
+    .unwrap();
+    write_summaries_db(
+        &orca_hash.join("conversation_summaries.db"),
+        &[(
+            u_orca,
+            SECRET_TITLE,
+            &format!(r#"["file://{proj_str}","file:///tmp/orca-scratch"]"#),
+            "",
+            0,
+        )],
+    );
+
+    // 4. Future Layer-3 cockpit ("herdr") enabled in cockpit-paths.toml (no summaries DB; uses
+    //    prompt `Command Working Directory:` header).
+    let herdr_tr = home.join(format!(
+        ".herdr/sessions/abc/brain/{u_herdr}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(herdr_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &herdr_tr,
+        minimal_ag_tr(
+            "2026-12-25T12:00:00Z",
+            "2026-12-25T12:00:05Z",
+            5000,
+            500,
+            &format!("Command Working Directory: {proj_str}\\n{SECRET_PROMPT}"),
+        ),
+    )
+    .unwrap();
+
+    // 5. Disabled cockpit ("offboard") whose transcript must NOT be discovered.
+    let dis_tr = home.join(format!(
+        ".offboard/brain/{u_disabled}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(dis_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &dis_tr,
+        minimal_ag_tr(
+            "2026-12-25T12:30:00Z",
+            "2026-12-25T12:30:05Z",
+            6000,
+            600,
+            &format!("Command Working Directory: {proj_str}"),
+        ),
+    )
+    .unwrap();
+
+    // 6. Decoy T3 DB on disk — t3 is disabled in cockpit-paths.toml so it must NOT be opened.
+    let decoy_t3 = home.join(".t3/userdata/statev2.sqlite");
+    std::fs::create_dir_all(decoy_t3.parent().unwrap()).unwrap();
+    std::fs::write(&decoy_t3, "not-a-valid-sqlite-db").unwrap();
+
+    // Write cockpit-paths.toml + host-local overlay (overlay enables orca & disables t3).
+    let cfg = home.join(".config/agents/cockpit-paths.toml");
+    std::fs::create_dir_all(cfg.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cfg,
+        r#"
+schema_version = 1
+
+[core]
+transcript_globs = [
+  "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+  "~/.local/share/agent-board/state/transcripts/**/*.jsonl",
+]
+worktree_roots = [
+  "~/.local/share/agent-board/worktrees",
+]
+exclude_paths = [
+  "~/.local/state/agent-board/secrets",
+]
+
+[[cockpits]]
+id = "t3"
+enabled = true
+entrypoint = "t3-code"
+transcript_globs = [
+  "~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl",
+]
+[cockpits.profiler]
+sqlite_db = "~/.t3/userdata/statev2.sqlite"
+
+[[cockpits]]
+id = "orca"
+enabled = false
+entrypoint = "orca"
+transcript_globs = [
+  "~/.orca/sessions/**/*.jsonl",
+]
+
+[[cockpits]]
+id = "herdr"
+enabled = true
+entrypoint = "herdr"
+transcript_globs = [
+  "~/.herdr/sessions/*/brain/*/.system_generated/logs/transcript.jsonl",
+]
+
+[[cockpits]]
+id = "offboard"
+enabled = false
+entrypoint = "offboard"
+transcript_globs = [
+  "~/.offboard/brain/*/.system_generated/logs/transcript.jsonl",
+]
+"#,
+    )
+    .unwrap();
+
+    let overlay = home.join(".local/state/agents/cockpit-paths.local.toml");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(
+        &overlay,
+        r#"
+schema_version = 1
+
+[[cockpits]]
+id = "t3"
+enabled = false
+
+[[cockpits]]
+id = "orca"
+enabled = true
+"#,
+    )
+    .unwrap();
+
+    let out = home.join("out");
+    let res = Command::new(env!("CARGO_BIN_EXE_agentprof"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("BOARD_HOME", &board_home)
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .args([
+            "scan",
+            "--project",
+            &proj_str,
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--billing-log",
+            "/nonexistent/billing.jsonl",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|s| s["source"] == "antigravity")
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 5, "unexpected sessions: {ids:?}");
+    assert!(!ids.contains(&u_disabled));
+    assert!(!ids.contains(&u_other));
+
+    let s_cli = session(&rows, &format!("antigravity:{u_cli}"));
+    assert_eq!(s_cli["client"], "antigravity-cli");
+    assert_eq!(s_cli["match_basis"], "cwd");
+    assert_eq!(s_cli["total"]["tokens"]["input"], 1000);
+
+    // Deduplicated: emitted once, uses richer native transcript.jsonl (2500 input tokens, not ACP 9999).
+    let s_dedup = session(&rows, &format!("antigravity:{u_dedup}"));
+    assert_eq!(s_dedup["client"], "agent-board");
+    assert_eq!(s_dedup["match_basis"], "cwd");
+    assert_eq!(s_dedup["total"]["tokens"]["input"], 2500);
+
+    // ACP-only session (no native brain transcript) parsed via parse_acp_transcript.
+    let s_acp = session(&rows, &format!("antigravity:{u_acp_only}"));
+    assert_eq!(s_acp["client"], "agent-board");
+    assert_eq!(s_acp["match_basis"], "cwd");
+    assert_eq!(s_acp["total"]["tokens"]["input"], 4000);
+    assert_eq!(s_acp["total"]["tokens"]["cache_read"], 500);
+    assert_eq!(s_acp["total"]["tokens"]["output"], 400);
+    assert_eq!(s_acp["total"]["tokens"]["reasoning"], 10);
+    assert_eq!(s_acp["tools"]["run_command"]["calls"], 1);
+    assert_eq!(s_acp["tools"]["run_command"]["errors"], 0);
+
+    let s_orca = session(&rows, &format!("antigravity:{u_orca}"));
+    assert_eq!(s_orca["client"], "orca");
+    assert_eq!(s_orca["match_basis"], "cwd");
+    assert_eq!(s_orca["total"]["tokens"]["input"], 3000);
+
+    let s_herdr = session(&rows, &format!("antigravity:{u_herdr}"));
+    assert_eq!(s_herdr["client"], "herdr");
+    assert_eq!(s_herdr["match_basis"], "cwd");
+    assert_eq!(s_herdr["total"]["tokens"]["input"], 5000);
+
+    let sj = scan_json(&out);
+    assert_eq!(sj["inputs"]["cockpit_paths"]["source"], "file");
+    assert_eq!(
+        sj["inputs"]["cockpit_paths"]["enabled_cockpits"],
+        json!(["orca", "herdr"])
+    );
+    assert_eq!(sj["inputs"]["t3_db"]["open"], "disabled");
+    assert_eq!(sj["coverage"]["t3"]["present"], false);
+    assert_eq!(sj["coverage"]["antigravity"]["present"], true);
+    assert_eq!(sj["coverage"]["antigravity"]["acp_files_indexed"], 2);
+
+    // Report works and privacy holds across all files.
+    let md = report(&out);
+    assert!(md.contains("| antigravity |"), "{md}");
+    for name in ["sessions.jsonl", "findings.jsonl", "scan.json"] {
+        let text = std::fs::read_to_string(out.join(name)).unwrap();
+        for secret in [SECRET_PROMPT, SECRET_OUTPUT, SECRET_TITLE] {
+            assert!(!text.contains(secret), "{name} leaks {secret}");
+        }
+    }
+    assert!(
+        !md.contains(SECRET_PROMPT) && !md.contains(SECRET_OUTPUT) && !md.contains(SECRET_TITLE)
+    );
+}
+
+#[test]
+fn fallback_without_cockpit_paths_and_overrides_work_with_zero_t3() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let board_home = home.join("my-board");
+    let proj = "/work/standalone-proj";
+
+    // No cockpit-paths.toml and no ~/.t3 directory at all!
+    let u_cli = "aaaaaaaa-1111-1111-1111-111111111111";
+    let u_ab = "bbbbbbbb-2222-2222-2222-222222222222";
+    let u_orca = "cccccccc-3333-3333-3333-333333333333";
+
+    let cli_tr = home.join(format!(
+        ".gemini/antigravity-cli/brain/{u_cli}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(cli_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cli_tr,
+        minimal_ag_tr(
+            "2026-12-25T08:00:00Z",
+            "2026-12-25T08:00:10Z",
+            700,
+            70,
+            &format!("Command Working Directory: {proj}"),
+        ),
+    )
+    .unwrap();
+
+    let ab_tr = board_home.join("state/transcripts/run-fallback.jsonl");
+    std::fs::create_dir_all(ab_tr.parent().unwrap()).unwrap();
+    std::fs::write(&ab_tr, minimal_acp_tr("run-fallback", u_ab, proj, 800, 80)).unwrap();
+
+    let orca_tr = home.join(format!(
+        "Library/Application Support/orca/agy-sessions/h1/brain/{u_orca}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(orca_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &orca_tr,
+        minimal_ag_tr(
+            "2026-12-25T08:10:00Z",
+            "2026-12-25T08:10:10Z",
+            900,
+            90,
+            &format!("Command Working Directory: {proj}"),
+        ),
+    )
+    .unwrap();
+
+    let out = home.join("out-fallback");
+    let res = Command::new(env!("CARGO_BIN_EXE_agentprof"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("BOARD_HOME", &board_home)
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .args([
+            "scan",
+            "--project",
+            proj,
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--billing-log",
+            "/nonexistent/billing.jsonl",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    let ids: Vec<&str> = rows
+        .iter()
+        .filter(|s| s["source"] == "antigravity")
+        .map(|s| s["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 3, "fallback sessions: {ids:?}");
+    assert_eq!(
+        session(&rows, &format!("antigravity:{u_cli}"))["client"],
+        "antigravity-cli"
+    );
+    assert_eq!(
+        session(&rows, &format!("antigravity:{u_ab}"))["client"],
+        "agent-board"
+    );
+    assert_eq!(
+        session(&rows, &format!("antigravity:{u_orca}"))["client"],
+        "orca"
+    );
+    let sj = scan_json(&out);
+    assert_eq!(sj["inputs"]["cockpit_paths"]["source"], "fallback");
+    assert_eq!(sj["inputs"]["t3_db"]["open"], "absent");
+    assert_eq!(sj["coverage"]["t3"]["present"], false);
+
+    // Explicit --antigravity-dir override isolates discovery to that directory only.
+    let override_dir = home.join("override-ag");
+    let u_ov = "dddddddd-4444-4444-4444-444444444444";
+    let ov_tr = override_dir.join(format!("{u_ov}/.system_generated/logs/transcript.jsonl"));
+    std::fs::create_dir_all(ov_tr.parent().unwrap()).unwrap();
+    std::fs::write(
+        &ov_tr,
+        minimal_ag_tr(
+            "2026-12-25T09:00:00Z",
+            "2026-12-25T09:00:05Z",
+            123,
+            12,
+            &format!("Command Working Directory: {proj}"),
+        ),
+    )
+    .unwrap();
+    let out_ov = home.join("out-override");
+    let res = Command::new(env!("CARGO_BIN_EXE_agentprof"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("BOARD_HOME", &board_home)
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .args([
+            "scan",
+            "--project",
+            proj,
+            "--out",
+            out_ov.to_str().unwrap(),
+            "--antigravity-dir",
+            override_dir.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--billing-log",
+            "/nonexistent/billing.jsonl",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let ov_rows = read_jsonl(&out_ov.join("sessions.jsonl"));
+    assert_eq!(ov_rows.len(), 1);
+    assert_eq!(ov_rows[0]["id"], u_ov);
+    assert_eq!(
+        scan_json(&out_ov)["inputs"]["antigravity_dir"]["override"],
+        true
+    );
+}
+
+#[test]
+fn eager_cwd_seeded_child_links_to_parent_and_resumed_acp_segments_merge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path();
+    let board_home = home.join("board");
+    let proj = "/work/sub-and-resume";
+
+    // Child UUID sorts lexicographically BEFORE parent UUID, and BOTH transcripts
+    // carry `Command Working Directory:` (and empty workspace_uris in summaries DB)
+    // so the child is eagerly seeded as `main` before the parent is processed.
+    let u_child = "00000000-1111-1111-1111-111111111111";
+    let u_parent = "ffffffff-2222-2222-2222-222222222222";
+    let u_resumed = "99999999-3333-3333-3333-333333333333";
+
+    let brain = home.join(".gemini/antigravity-cli/brain");
+    let parent_tr = [
+        format!(
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-25T10:00:00Z","content":"Command Working Directory: {proj}\nwork"}}"#
+        ),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-25T10:00:02Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":0,"output_tokens":50,"tool_calls":[{"name":"invoke_subagent","args":{"TypeName":"\"self\""}}]}"#.to_string(),
+        format!(
+            r#"{{"step_index":2,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-25T10:00:04Z","content":"Created At: 2026-12-25T10:00:02Z\nCompleted At: 2026-12-25T10:00:04Z\nCreated the following subagent:\n{{\"conversationId\": \"{u_child}\"}}\n"}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    let p_parent = brain.join(format!(
+        "{u_parent}/.system_generated/logs/transcript.jsonl"
+    ));
+    std::fs::create_dir_all(p_parent.parent().unwrap()).unwrap();
+    std::fs::write(&p_parent, parent_tr).unwrap();
+
+    let p_child = brain.join(format!("{u_child}/.system_generated/logs/transcript.jsonl"));
+    std::fs::create_dir_all(p_child.parent().unwrap()).unwrap();
+    std::fs::write(
+        &p_child,
+        minimal_ag_tr(
+            "2026-12-25T10:00:03Z",
+            "2026-12-25T10:00:05Z",
+            200,
+            20,
+            &format!("Command Working Directory: {proj}\\nsub work"),
+        ),
+    )
+    .unwrap();
+
+    // Summary DB has empty `workspace_uris = "[]"` for both -> must fall back to transcript cwd!
+    write_summaries_db(
+        &home.join(".gemini/antigravity-cli/conversation_summaries.db"),
+        &[
+            (u_parent, "Parent", "[]", "", 0),
+            (u_child, "Child", "[]", "", 0),
+        ],
+    );
+
+    // Two ACP transcript files sharing the same session_id: first via session/new,
+    // second resumed via session/load. Both turns & tokens must be merged.
+    let ab_dir = board_home.join("state/transcripts");
+    std::fs::create_dir_all(&ab_dir).unwrap();
+    std::fs::write(
+        ab_dir.join("run-1.jsonl"),
+        minimal_acp_tr("run-1", u_resumed, proj, 1000, 100),
+    )
+    .unwrap();
+    let resumed_tr = [
+        format!(
+            r#"{{"at":"2026-12-25T10:05:00Z","dir":"client","payload":{{"id":1,"jsonrpc":"2.0","method":"session/load","params":{{"cwd":"{proj}","sessionId":"{u_resumed}","model":"gemini-4-neon"}}}},"run_id":"run-2","session_id":"{u_resumed}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:05:01Z","dir":"client","payload":{{"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{{"prompt":[{{"text":"continue","type":"text"}}],"sessionId":"{u_resumed}"}}}},"run_id":"run-2","session_id":"{u_resumed}"}}"#
+        ),
+        format!(
+            r#"{{"at":"2026-12-25T10:05:06Z","dir":"agent","payload":{{"id":2,"jsonrpc":"2.0","result":{{"stopReason":"end_turn","usage":{{"cachedReadTokens":200,"cachedWriteTokens":0,"inputTokens":600,"outputTokens":60,"thoughtTokens":5,"totalTokens":860}}}}}},"run_id":"run-2","session_id":"{u_resumed}"}}"#
+        ),
+    ]
+    .join("\n")
+        + "\n";
+    std::fs::write(ab_dir.join("run-2.jsonl"), resumed_tr).unwrap();
+
+    let out = home.join("out");
+    let res = Command::new(env!("CARGO_BIN_EXE_agentprof"))
+        .current_dir(home)
+        .env("HOME", home)
+        .env("BOARD_HOME", &board_home)
+        .env_remove("COCKPIT_PATHS_CONFIG")
+        .env_remove("COCKPIT_PATHS_LOCAL")
+        .args([
+            "scan",
+            "--project",
+            proj,
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--billing-log",
+            "/nonexistent/billing.jsonl",
+            "--timezone",
+            "UTC",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    let sc = session(&rows, &format!("antigravity:{u_child}"));
+    assert_eq!(sc["role"], "subagent");
+    assert_eq!(sc["parent_id"], u_parent);
+    assert_eq!(sc["spawn"]["mechanism"], "antigravity-subagent");
+    assert_eq!(sc["spawn"]["agent_type"], "self");
+    assert_eq!(sc["spawn"]["depth"], 1);
+
+    let sr = session(&rows, &format!("antigravity:{u_resumed}"));
+    assert_eq!(sr["turns"], 2);
+    assert_eq!(sr["total"]["requests"], 2);
+    assert_eq!(sr["total"]["tokens"]["input"], 1600);
+    assert_eq!(sr["total"]["tokens"]["output"], 160);
+    assert_eq!(sr["transcript"]["segments"].as_array().unwrap().len(), 2);
+
+    let sj = scan_json(&out);
+    assert_eq!(sj["coverage"]["antigravity"]["main_sessions"], 2);
+    assert_eq!(sj["coverage"]["antigravity"]["subagent_sessions"], 1);
 }
