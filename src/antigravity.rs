@@ -10,6 +10,7 @@
 //! - Rotated-log reconstruction from T3 `orchestration_v2_projection_turn_items`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
@@ -347,62 +348,102 @@ pub fn load_conversation_summaries(
     Some(map)
 }
 
+#[derive(Deserialize, Default)]
+struct CwdProbe {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    cwd: Option<String>,
+    working_directory: Option<String>,
+    workspace: Option<String>,
+    workspace_uri: Option<String>,
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<ToolCall>,
+}
+
+fn line_may_carry_cwd(line: &str) -> bool {
+    line.contains("\"USER_INPUT\"")
+        || line.contains("\"SYSTEM_MESSAGE\"")
+        || line.contains("\"cwd\"")
+        || line.contains("\"Cwd\"")
+        || line.contains("\"working_directory\"")
+        || line.contains("\"workspace\"")
+        || line.contains("\"workspace_uri\"")
+}
+
+fn probe_cwd_line(line: &str, fallback_tool_cwd: &mut Option<String>) -> Option<String> {
+    if line.trim().is_empty() || !line_may_carry_cwd(line) {
+        return None;
+    }
+    let Ok(r) = serde_json::from_str::<CwdProbe>(line) else {
+        return None;
+    };
+    for cand in [
+        r.cwd.as_deref(),
+        r.working_directory.as_deref(),
+        r.workspace.as_deref(),
+        r.workspace_uri.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(p) = normalize_uri_or_path(cand) {
+            return Some(p);
+        }
+    }
+    if matches!(r.kind.as_deref(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
+        && let Some(content) = r.content.as_deref()
+        && let Some(p) = extract_cwd_from_prompt(content)
+    {
+        return Some(p);
+    }
+    if fallback_tool_cwd.is_none() && r.kind.as_deref() == Some("PLANNER_RESPONSE") {
+        for tc in &r.tool_calls {
+            if let Some(p) =
+                arg_str(tc.args.as_ref(), &["Cwd", "cwd"]).and_then(|s| normalize_uri_or_path(&s))
+            {
+                *fallback_tool_cwd = Some(p);
+                break;
+            }
+        }
+    }
+    None
+}
+
 /// Extracts an explicit session working directory from an Antigravity
 /// `transcript.jsonl` when `conversation_summaries.db` is absent or lacks the
 /// conversation. Checks only strong cwd signals (record cwd fields, prompt
 /// `Command Working Directory:` / `Active Workspaces:` / `<RULE[...]>`, or
 /// explicit `Cwd` tool args) so file reads of another project never trigger
 /// cross-project misattribution.
+#[cfg(test)]
 pub fn extract_transcript_cwd(text: &str) -> Option<String> {
-    #[derive(Deserialize, Default)]
-    struct CwdProbe {
-        #[serde(rename = "type")]
-        kind: Option<String>,
-        cwd: Option<String>,
-        working_directory: Option<String>,
-        workspace: Option<String>,
-        workspace_uri: Option<String>,
-        content: Option<String>,
-        #[serde(default)]
-        tool_calls: Vec<ToolCall>,
-    }
-
     let mut fallback_tool_cwd: Option<String> = None;
     for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(r) = serde_json::from_str::<CwdProbe>(line) else {
-            continue;
-        };
-        for cand in [
-            r.cwd.as_deref(),
-            r.working_directory.as_deref(),
-            r.workspace.as_deref(),
-            r.workspace_uri.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            if let Some(p) = normalize_uri_or_path(cand) {
-                return Some(p);
-            }
-        }
-        if matches!(r.kind.as_deref(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
-            && let Some(content) = r.content.as_deref()
-            && let Some(p) = extract_cwd_from_prompt(content)
-        {
+        if let Some(p) = probe_cwd_line(line, &mut fallback_tool_cwd) {
             return Some(p);
         }
-        if fallback_tool_cwd.is_none() && r.kind.as_deref() == Some("PLANNER_RESPONSE") {
-            for tc in &r.tool_calls {
-                if let Some(p) = arg_str(tc.args.as_ref(), &["Cwd", "cwd"])
-                    .and_then(|s| normalize_uri_or_path(&s))
-                {
-                    fallback_tool_cwd = Some(p);
-                    break;
-                }
-            }
+    }
+    fallback_tool_cwd
+}
+
+/// Streaming variant of [`extract_transcript_cwd`] that scans a file line by
+/// line and skips JSON deserialization on non-candidate lines (such as large
+/// `GENERIC` tool outputs).
+pub fn extract_transcript_cwd_file(path: &Path) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut fallback_tool_cwd: Option<String> = None;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if let Some(p) = probe_cwd_line(&line, &mut fallback_tool_cwd) {
+            return Some(p);
         }
     }
     fallback_tool_cwd
@@ -1618,70 +1659,118 @@ fn json_id_key(v: &Value) -> Option<String> {
     }
 }
 
+fn peek_acp_line(line: &str, meta: &mut AcpMeta) {
+    if line.trim().is_empty() {
+        return;
+    }
+    let Ok(rec) = serde_json::from_str::<AcpLine>(line) else {
+        return;
+    };
+    if meta.run_id.is_none() {
+        meta.run_id = rec.run_id.filter(|s| !s.trim().is_empty());
+    }
+    if meta.session_id.is_none() {
+        meta.session_id = rec.session_id.filter(|s| !s.trim().is_empty());
+    }
+    let Some(p) = rec.payload else { return };
+    if p.jsonrpc.as_deref() == Some("2.0")
+        || matches!(
+            p.method.as_deref(),
+            Some(
+                "initialize" | "session/new" | "session/load" | "session/prompt" | "session/update"
+            )
+        )
+    {
+        meta.is_acp = true;
+    }
+    match p.method.as_deref() {
+        Some("session/new" | "session/load") => {
+            if meta.cwd.is_none()
+                && let Some(cwd) = p
+                    .params
+                    .as_ref()
+                    .and_then(|v| v.get("cwd"))
+                    .and_then(|v| v.as_str())
+                    .and_then(normalize_uri_or_path)
+            {
+                meta.cwd = Some(cwd);
+            }
+            if meta.session_id.is_none()
+                && let Some(sid) = p
+                    .params
+                    .as_ref()
+                    .and_then(|v| v.get("sessionId"))
+                    .and_then(|v| v.as_str())
+                && !sid.trim().is_empty()
+            {
+                meta.session_id = Some(sid.to_string());
+            }
+        }
+        Some("session/update") => {
+            if meta.title.is_none()
+                && let Some(u) = p.params.as_ref().and_then(|v| v.get("update"))
+                && u.get("sessionUpdate").and_then(|v| v.as_str()) == Some("session_info_update")
+                && let Some(t) = u.get("title").and_then(|v| v.as_str())
+                && !t.trim().is_empty()
+            {
+                meta.title = Some(t.to_string());
+            }
+        }
+        _ => {}
+    }
+    if meta.session_id.is_none()
+        && let Some(sid) = p
+            .result
+            .as_ref()
+            .and_then(|r| r.get("sessionId"))
+            .and_then(|v| v.as_str())
+        && !sid.trim().is_empty()
+    {
+        meta.session_id = Some(sid.to_string());
+    }
+}
+
 /// Inspects an ACP JSON-RPC transcript (`agent-board` `state/transcripts/run-*.jsonl`)
 /// to extract `session_id`, `run_id`, `cwd`, and `title`.
+#[cfg(test)]
 pub fn peek_acp_meta(text: &str) -> AcpMeta {
     let mut meta = AcpMeta::default();
     for line in text.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(rec) = serde_json::from_str::<AcpLine>(line) else {
-            continue;
-        };
-        if meta.run_id.is_none() {
-            meta.run_id = rec.run_id.filter(|s| !s.trim().is_empty());
-        }
-        if meta.session_id.is_none() {
-            meta.session_id = rec.session_id.filter(|s| !s.trim().is_empty());
-        }
-        let Some(p) = rec.payload else { continue };
-        if p.jsonrpc.as_deref() == Some("2.0")
-            || matches!(
-                p.method.as_deref(),
-                Some("initialize" | "session/new" | "session/prompt" | "session/update")
-            )
-        {
-            meta.is_acp = true;
-        }
-        match p.method.as_deref() {
-            Some("session/new") => {
-                if meta.cwd.is_none()
-                    && let Some(cwd) = p
-                        .params
-                        .as_ref()
-                        .and_then(|v| v.get("cwd"))
-                        .and_then(|v| v.as_str())
-                        .and_then(normalize_uri_or_path)
-                {
-                    meta.cwd = Some(cwd);
-                }
-            }
-            Some("session/update") => {
-                if meta.title.is_none()
-                    && let Some(u) = p.params.as_ref().and_then(|v| v.get("update"))
-                    && u.get("sessionUpdate").and_then(|v| v.as_str())
-                        == Some("session_info_update")
-                    && let Some(t) = u.get("title").and_then(|v| v.as_str())
-                    && !t.trim().is_empty()
-                {
-                    meta.title = Some(t.to_string());
-                }
-            }
-            _ => {}
-        }
-        if meta.session_id.is_none()
-            && let Some(sid) = p
-                .result
-                .as_ref()
-                .and_then(|r| r.get("sessionId"))
-                .and_then(|v| v.as_str())
-            && !sid.trim().is_empty()
-        {
-            meta.session_id = Some(sid.to_string());
+        peek_acp_line(line, &mut meta);
+        if meta.is_acp && meta.cwd.is_some() && meta.session_id.is_some() && meta.title.is_some() {
+            break;
         }
     }
     meta
+}
+
+/// Streaming variant of [`peek_acp_meta`] that reads from disk and stops as
+/// soon as header metadata is resolved (at most the first 256 lines once
+/// `is_acp` and `cwd` are known).
+pub fn peek_acp_meta_file(path: &Path) -> std::io::Result<AcpMeta> {
+    let file = std::fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut meta = AcpMeta::default();
+    let mut lines = 0usize;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        lines += 1;
+        let line = String::from_utf8_lossy(&buf);
+        peek_acp_line(&line, &mut meta);
+        if meta.is_acp && meta.cwd.is_some() && meta.session_id.is_some() && meta.title.is_some() {
+            break;
+        }
+        // `session/new` / `session/load` / `session_info_update` occur near the start of ACP runs.
+        if lines >= 256 && (!meta.is_acp || (meta.cwd.is_some() && meta.session_id.is_some())) {
+            break;
+        }
+    }
+    Ok(meta)
 }
 
 fn acp_update_output_text(u: &Value) -> String {
@@ -1708,13 +1797,26 @@ fn acp_update_output_text(u: &Value) -> String {
     }
 }
 
-/// Parses a headless ACP JSON-RPC transcript (`$BOARD_HOME/state/transcripts/run-*.jsonl`
+/// Parses one headless ACP JSON-RPC transcript (`$BOARD_HOME/state/transcripts/run-*.jsonl`
 /// or a cockpit's ACP session log) when no native Antigravity `transcript.jsonl` is
 /// available for the session.
+#[cfg(test)]
 pub fn parse_acp_transcript(
     id: &str,
     path: &Path,
     text: &str,
+    meta: Meta,
+    cx: &Ctx,
+    stats: &mut Stats,
+) -> Parsed {
+    parse_acp_transcripts(id, &[(path, text)], meta, cx, stats)
+}
+
+/// Parses one or more headless ACP JSON-RPC transcript segments belonging to
+/// the same session (e.g. a resumed `session/load` run sharing `session_id`).
+pub fn parse_acp_transcripts(
+    id: &str,
+    segments: &[(&Path, &str)],
     meta: Meta,
     cx: &Ctx,
     stats: &mut Stats,
@@ -1735,16 +1837,21 @@ pub fn parse_acp_transcript(
     if let Some(cwd) = meta.raw_cwd.as_deref() {
         arch.see_cwd(cwd);
     }
+    let primary_path = segments.last().map(|(p, _)| display_path(p));
     let mut tr = Trace {
-        evidence: display_path(path),
+        evidence: primary_path.clone().unwrap_or_default(),
         ..Trace::default()
     };
     let mut transcript = Transcript {
-        path: Some(display_path(path)),
+        path: primary_path,
         status: "present".into(),
+        segments: if segments.len() > 1 {
+            segments.iter().map(|(p, _)| display_path(p)).collect()
+        } else {
+            Vec::new()
+        },
         ..Transcript::default()
     };
-    stats.files += 1;
 
     let cwd = meta.raw_cwd.as_deref();
     let mut total = Acc::default();
@@ -1753,468 +1860,477 @@ pub fn parse_acp_transcript(
     let mut effort: Option<String> = None;
     let mut start: Option<i64> = None;
     let mut end: Option<i64> = None;
-    let mut turn_start: Option<i64> = None;
-    let mut last_ts: Option<i64> = None;
     let mut turns = 0u64;
     let mut active = 0i64;
     let mut timed = 0u64;
-    let mut prompt_ids: HashSet<String> = HashSet::new();
-    let mut pending_calls: HashMap<String, PendingCall> = HashMap::new();
-    let mut completed_calls: HashSet<String> = HashSet::new();
     let mut children: Vec<ChildSpawn> = Vec::new();
 
-    for (i, line) in text.lines().enumerate() {
-        let ln = i as u64 + 1;
-        if line.trim().is_empty() {
-            continue;
-        }
-        transcript.lines += 1;
-        stats.lines += 1;
-        let rec: AcpLine = match serde_json::from_str(line) {
-            Ok(r) => r,
-            Err(_) => {
-                transcript.bad_lines += 1;
-                stats.bad_lines += 1;
+    for &(seg_path, text) in segments {
+        stats.files += 1;
+        tr.evidence = display_path(seg_path);
+        let mut turn_start: Option<i64> = None;
+        let mut last_ts: Option<i64> = None;
+        let mut prompt_ids: HashSet<String> = HashSet::new();
+        let mut pending_calls: HashMap<String, PendingCall> = HashMap::new();
+        let mut completed_calls: HashSet<String> = HashSet::new();
+
+        for (i, line) in text.lines().enumerate() {
+            let ln = i as u64 + 1;
+            if line.trim().is_empty() {
                 continue;
             }
-        };
-        let ts = rec.at.as_deref().and_then(parse_ts);
-        if let Some(t) = ts {
-            start = Some(start.map_or(t, |cur| cur.min(t)));
-            end = Some(end.map_or(t, |cur| cur.max(t)));
-        }
-        let Some(p) = rec.payload else { continue };
-        let dir = rec.dir.as_deref().unwrap_or("");
-
-        match (dir, p.method.as_deref()) {
-            ("client", Some("session/new")) => {
-                if let Some(params) = p.params.as_ref() {
-                    if let Some(m) = params.get("model").and_then(|v| v.as_str()) {
-                        let (base, eff) = split_model_effort(m);
-                        model = Some(base);
-                        if eff.is_some() {
-                            effort = eff;
-                        }
-                    }
-                    if let Some(opts) = params.get("options")
-                        && let Some(e) = opts
-                            .get("thought_level")
-                            .or_else(|| opts.get("effort"))
-                            .and_then(|v| v.as_str())
-                    {
-                        effort = Some(e.to_string());
-                    }
+            transcript.lines += 1;
+            stats.lines += 1;
+            let rec: AcpLine = match serde_json::from_str(line) {
+                Ok(r) => r,
+                Err(_) => {
+                    transcript.bad_lines += 1;
+                    stats.bad_lines += 1;
+                    continue;
                 }
+            };
+            let ts = rec.at.as_deref().and_then(parse_ts);
+            if let Some(t) = ts {
+                start = Some(start.map_or(t, |cur| cur.min(t)));
+                end = Some(end.map_or(t, |cur| cur.max(t)));
             }
-            ("client", Some("session/set_config_option")) => {
-                if let Some(params) = p.params.as_ref() {
-                    let cid = params
-                        .get("configId")
-                        .or_else(|| params.get("id"))
-                        .and_then(|v| v.as_str());
-                    let val = params.get("value").and_then(|v| v.as_str());
-                    match (cid, val) {
-                        (Some("model"), Some(m)) => {
+            let Some(p) = rec.payload else { continue };
+            let dir = rec.dir.as_deref().unwrap_or("");
+
+            match (dir, p.method.as_deref()) {
+                ("client", Some("session/new" | "session/load")) => {
+                    if let Some(params) = p.params.as_ref() {
+                        if let Some(m) = params.get("model").and_then(|v| v.as_str()) {
                             let (base, eff) = split_model_effort(m);
                             model = Some(base);
                             if eff.is_some() {
                                 effort = eff;
                             }
                         }
-                        (Some("thought_level" | "effort"), Some(e)) => {
+                        if let Some(opts) = params.get("options")
+                            && let Some(e) = opts
+                                .get("thought_level")
+                                .or_else(|| opts.get("effort"))
+                                .and_then(|v| v.as_str())
+                        {
                             effort = Some(e.to_string());
                         }
-                        _ => {}
                     }
                 }
-            }
-            ("client", Some("session/prompt")) => {
-                if let (Some(st), Some(lt)) = (turn_start, last_ts) {
-                    active += (lt - st).max(0);
-                    timed += 1;
-                    tr.intervals.push((st, lt.max(st)));
-                }
-                if let Some(t) = ts {
-                    tr.times.push(t);
-                }
-                turn_start = ts;
-                last_ts = None;
-                turns += 1;
-                if let Some(req_id) = p.id.as_ref().and_then(json_id_key) {
-                    prompt_ids.insert(req_id);
-                }
-            }
-            ("agent", Some("session/update")) => {
-                let Some(u) = p.params.as_ref().and_then(|v| v.get("update")) else {
-                    continue;
-                };
-                let kind = u
-                    .get("sessionUpdate")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if let Some(t) = ts {
-                    last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
-                    tr.times.push(t);
-                }
-                match kind {
-                    "session_info_update" => {
-                        if cx.include_titles
-                            && s.title.is_none()
-                            && let Some(t) = u.get("title").and_then(|v| v.as_str())
-                            && !t.trim().is_empty()
-                        {
-                            s.title = Some(t.to_string());
+                ("client", Some("session/set_config_option")) => {
+                    if let Some(params) = p.params.as_ref() {
+                        let cid = params
+                            .get("configId")
+                            .or_else(|| params.get("id"))
+                            .and_then(|v| v.as_str());
+                        let val = params.get("value").and_then(|v| v.as_str());
+                        match (cid, val) {
+                            (Some("model"), Some(m)) => {
+                                let (base, eff) = split_model_effort(m);
+                                model = Some(base);
+                                if eff.is_some() {
+                                    effort = eff;
+                                }
+                            }
+                            (Some("thought_level" | "effort"), Some(e)) => {
+                                effort = Some(e.to_string());
+                            }
+                            _ => {}
                         }
                     }
-                    "usage_update" => {
-                        if let Some(sz) = u.get("size").and_then(|v| v.as_u64())
-                            && sz > 0
-                        {
-                            s.context_window = Some(s.context_window.map_or(sz, |c| c.max(sz)));
-                            if let Some(used) = u.get("used").and_then(|v| v.as_u64())
-                                && used > 0
+                }
+                ("client", Some("session/prompt")) => {
+                    if let (Some(st), Some(lt)) = (turn_start, last_ts) {
+                        active += (lt - st).max(0);
+                        timed += 1;
+                        tr.intervals.push((st, lt.max(st)));
+                    }
+                    if let Some(t) = ts {
+                        tr.times.push(t);
+                    }
+                    turn_start = ts;
+                    last_ts = None;
+                    turns += 1;
+                    if let Some(req_id) = p.id.as_ref().and_then(json_id_key) {
+                        prompt_ids.insert(req_id);
+                    }
+                }
+                ("agent", Some("session/update")) => {
+                    let Some(u) = p.params.as_ref().and_then(|v| v.get("update")) else {
+                        continue;
+                    };
+                    let kind = u
+                        .get("sessionUpdate")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if let Some(t) = ts {
+                        last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                        tr.times.push(t);
+                    }
+                    match kind {
+                        "session_info_update" => {
+                            if cx.include_titles
+                                && s.title.is_none()
+                                && let Some(t) = u.get("title").and_then(|v| v.as_str())
+                                && !t.trim().is_empty()
                             {
-                                s.max_prompt_tokens =
-                                    Some(s.max_prompt_tokens.map_or(used, |m| m.max(used)));
-                                if used as f64 >= cx.context_ratio * sz as f64 {
-                                    tr.near_context.push((used, sz, ln));
-                                }
+                                s.title = Some(t.to_string());
                             }
                         }
-                    }
-                    "tool_call" => {
-                        let call_id = u
-                            .get("toolCallId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !call_id.is_empty() && pending_calls.contains_key(&call_id) {
-                            continue;
-                        }
-                        let name = u
-                            .get("name")
-                            .or_else(|| u.get("title"))
-                            .or_else(|| u.get("kind"))
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown")
-                            .to_string();
-                        let args = u
-                            .get("args")
-                            .or_else(|| u.get("rawInput"))
-                            .and_then(|v| v.as_object());
-                        s.tools.entry(name.clone()).or_default().calls += 1;
-                        let mut query = false;
-                        let mut url = None;
-                        let mut subagent_type = None;
-                        let mut workflow_cwd = None;
-                        let read = match name.as_str() {
-                            "read_file" | "view_file" | "Read" => {
-                                if let Some(fp) =
-                                    arg_str(args, &["Path", "AbsolutePath", "path", "file_path"])
+                        "usage_update" => {
+                            if let Some(sz) = u.get("size").and_then(|v| v.as_u64())
+                                && sz > 0
+                            {
+                                s.context_window = Some(s.context_window.map_or(sz, |c| c.max(sz)));
+                                if let Some(used) = u.get("used").and_then(|v| v.as_u64())
+                                    && used > 0
                                 {
-                                    tr.read(&fp, &read_range(args), ln);
-                                    if let Some(abs) = resolve_path(cwd, &fp) {
-                                        arch.read(&abs);
+                                    s.max_prompt_tokens =
+                                        Some(s.max_prompt_tokens.map_or(used, |m| m.max(used)));
+                                    if used as f64 >= cx.context_ratio * sz as f64 {
+                                        tr.near_context.push((used, sz, ln));
                                     }
                                 }
-                                true
                             }
-                            "run_command" => {
-                                if let Some(cmd) = arg_str(args, &["CommandLine", "command"]) {
-                                    tr.command(&cmd, ln);
-                                    query = arch.shell(&cmd, cwd);
-                                    let read = shell_read(&cmd, cwd);
-                                    if let Some((fp, range)) = &read {
-                                        tr.read(fp, range, ln);
-                                        arch.read(fp);
-                                    }
-                                    read.is_some()
-                                } else {
-                                    false
-                                }
-                            }
-                            "grep_search" => {
-                                let sp = arg_str(args, &["SearchPath", "path"]);
-                                arch.grep_tool(sp.as_deref(), cwd);
-                                false
-                            }
-                            "call_mcp_tool" => {
-                                if let Some(tn) = arg_str(args, &["ToolName", "tool_name"]) {
-                                    arch.tool(&tn);
-                                }
-                                false
-                            }
-                            "search_web" => {
-                                url = Some("(web-search)".into());
-                                false
-                            }
-                            "read_url_content" | "fetch_url" => {
-                                url = arg_str(args, &["Url", "url"]);
-                                false
-                            }
-                            "invoke_subagent" => {
-                                subagent_type = arg_str(args, &["TypeName", "Role"]);
-                                false
-                            }
-                            "run_workflow" => {
-                                workflow_cwd =
-                                    arg_str(args, &["Cwd", "cwd"]).filter(|s| !s.is_empty());
-                                false
-                            }
-                            _ => {
-                                arch.tool(&name);
-                                false
-                            }
-                        };
-                        if read {
-                            reads.calls += 1;
                         }
-                        if is_poll_tool(&name, args) {
-                            *tr.polls.entry(name.clone()).or_default() += 1;
-                        }
-                        if !call_id.is_empty() {
-                            pending_calls.insert(
-                                call_id,
-                                PendingCall {
-                                    name,
-                                    ts,
-                                    url,
-                                    read,
-                                    query,
-                                    subagent_type,
-                                    workflow_cwd,
-                                },
-                            );
-                        }
-                    }
-                    "tool_call_update" => {
-                        let status = u.get("status").and_then(|v| v.as_str()).unwrap_or("");
-                        if !matches!(
-                            status,
-                            "completed" | "failed" | "error" | "cancelled" | "canceled"
-                        ) {
-                            continue;
-                        }
-                        let call_id = u
-                            .get("toolCallId")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        if !call_id.is_empty() && !completed_calls.insert(call_id.clone()) {
-                            continue;
-                        }
-                        let pc = if !call_id.is_empty() {
-                            pending_calls.remove(&call_id)
-                        } else {
-                            None
-                        };
-                        let pc = pc.unwrap_or_else(|| {
+                        "tool_call" => {
+                            let call_id = u
+                                .get("toolCallId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !call_id.is_empty() && pending_calls.contains_key(&call_id) {
+                                continue;
+                            }
+                            // Never fall back to `title`, which may carry file paths or shell args.
                             let name = u
                                 .get("name")
-                                .or_else(|| u.get("title"))
                                 .or_else(|| u.get("kind"))
                                 .and_then(|v| v.as_str())
                                 .unwrap_or("unknown")
                                 .to_string();
+                            let args = u
+                                .get("args")
+                                .or_else(|| u.get("rawInput"))
+                                .and_then(|v| v.as_object());
                             s.tools.entry(name.clone()).or_default().calls += 1;
-                            PendingCall {
-                                name,
-                                ts: None,
-                                url: None,
-                                read: false,
-                                query: false,
-                                subagent_type: None,
-                                workflow_cwd: None,
-                            }
-                        });
-                        let body = acp_update_output_text(u);
-                        if pc.name == "invoke_subagent"
-                            && let Some(cid) = extract_subagent_conversation_id(&body)
-                        {
-                            push_child(
-                                &mut children,
-                                id,
-                                ChildSpawn {
-                                    conversation_id: cid,
-                                    mechanism: "antigravity-subagent".into(),
-                                    agent_type: pc.subagent_type.clone(),
-                                    raw_cwd: None,
-                                },
-                            );
-                        } else if pc.name == "run_workflow" {
-                            push_workflow_children(&mut children, id, &body, &pc.workflow_cwd);
-                        }
-                        let chars = body.chars().count() as u64;
-                        if pc.read {
-                            reads.result_chars += chars;
-                        }
-                        let exit_code = (pc.name == "run_command")
-                            .then(|| command_exit_code(&body))
-                            .flatten();
-                        let no_hit = pc.query && exit_code == Some(1);
-                        if no_hit {
-                            arch.no_hit();
-                        }
-                        let is_err = !no_hit
-                            && (matches!(status, "failed" | "error")
-                                || exit_code.is_some_and(|c| c != 0));
-                        let stat = s.tools.entry(pc.name.clone()).or_default();
-                        stat.results += 1;
-                        if is_err {
-                            stat.errors += 1;
-                        }
-                        if let Some(lat) = pc.ts.zip(ts).map(|(a, b)| (b - a).max(0) as u64) {
-                            stat.latency_ms_total += lat;
-                            stat.latency_ms_max = stat.latency_ms_max.max(lat);
-                        }
-                        stat.result_chars_total += chars;
-                        stat.result_chars_max = stat.result_chars_max.max(chars);
-                        tr.outcomes.push((is_err, ln));
-                        if chars >= cx.large_output_chars {
-                            tr.large_outputs.push((pc.name.clone(), chars, ln));
-                        }
-                        if let Some(u_url) = &pc.url {
-                            if u_url == "(web-search)" {
-                                let st = if is_err {
-                                    classify_web_error(&body)
-                                } else {
-                                    "ok".into()
-                                };
-                                *s.web
-                                    .entry("(web-search)".into())
-                                    .or_default()
-                                    .entry(st)
-                                    .or_default() += 1;
-                            } else if let Some(host) = host_of(u_url) {
-                                let st = if is_err {
-                                    classify_web_error(&body)
-                                } else {
-                                    "ok-no-status".into()
-                                };
-                                *s.web.entry(host).or_default().entry(st).or_default() += 1;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            ("agent", None) => {
-                if let Some(res) = p.result.as_ref() {
-                    if let Some(opts) = res.get("configOptions").and_then(|v| v.as_array()) {
-                        for opt in opts {
-                            let oid = opt.get("id").and_then(|v| v.as_str());
-                            let cur = opt.get("currentValue").and_then(|v| v.as_str());
-                            match (oid, cur) {
-                                (Some("model"), Some(m)) if model.is_none() => {
-                                    let (base, eff) = split_model_effort(m);
-                                    model = Some(base);
-                                    if effort.is_none() && eff.is_some() {
-                                        effort = eff;
+                            let mut query = false;
+                            let mut url = None;
+                            let mut subagent_type = None;
+                            let mut workflow_cwd = None;
+                            let read = match name.as_str() {
+                                "read_file" | "view_file" | "Read" => {
+                                    if let Some(fp) = arg_str(
+                                        args,
+                                        &["Path", "AbsolutePath", "path", "file_path"],
+                                    ) {
+                                        tr.read(&fp, &read_range(args), ln);
+                                        if let Some(abs) = resolve_path(cwd, &fp) {
+                                            arch.read(&abs);
+                                        }
+                                    }
+                                    true
+                                }
+                                "run_command" => {
+                                    if let Some(cmd) = arg_str(args, &["CommandLine", "command"]) {
+                                        tr.command(&cmd, ln);
+                                        query = arch.shell(&cmd, cwd);
+                                        let read = shell_read(&cmd, cwd);
+                                        if let Some((fp, range)) = &read {
+                                            tr.read(fp, range, ln);
+                                            arch.read(fp);
+                                        }
+                                        read.is_some()
+                                    } else {
+                                        false
                                     }
                                 }
-                                (Some("thought_level" | "effort"), Some(e)) if effort.is_none() => {
-                                    effort = Some(e.to_string());
+                                "grep_search" => {
+                                    let sp = arg_str(args, &["SearchPath", "path"]);
+                                    arch.grep_tool(sp.as_deref(), cwd);
+                                    false
                                 }
-                                _ => {}
+                                "call_mcp_tool" => {
+                                    if let Some(tn) = arg_str(args, &["ToolName", "tool_name"]) {
+                                        arch.tool(&tn);
+                                    }
+                                    false
+                                }
+                                "search_web" => {
+                                    url = Some("(web-search)".into());
+                                    false
+                                }
+                                "read_url_content" | "fetch_url" => {
+                                    url = arg_str(args, &["Url", "url"]);
+                                    false
+                                }
+                                "invoke_subagent" => {
+                                    subagent_type = arg_str(args, &["TypeName", "Role"]);
+                                    false
+                                }
+                                "run_workflow" => {
+                                    workflow_cwd =
+                                        arg_str(args, &["Cwd", "cwd"]).filter(|s| !s.is_empty());
+                                    false
+                                }
+                                _ => {
+                                    arch.tool(&name);
+                                    false
+                                }
+                            };
+                            if read {
+                                reads.calls += 1;
                             }
-                        }
-                    }
-                    let req_key = p.id.as_ref().and_then(json_id_key);
-                    let is_prompt_res = req_key.as_deref().is_some_and(|k| prompt_ids.remove(k))
-                        || res.get("stopReason").is_some()
-                        || res.get("usage").is_some();
-                    if is_prompt_res {
-                        if let Some(t) = ts {
-                            last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
-                            tr.times.push(t);
-                        }
-                        if let Some(sr) = res.get("stopReason").and_then(|v| v.as_str())
-                            && matches!(sr, "cancelled" | "canceled" | "interrupted")
-                        {
-                            s.aborts += 1;
-                        }
-                        if let Some(u) = res.get("usage") {
-                            let inp = u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let cr = u
-                                .get("cachedReadTokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let cw = u
-                                .get("cachedWriteTokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
-                            let out = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            let thought =
-                                u.get("thoughtTokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            if inp > 0 || cr > 0 || cw > 0 || out > 0 {
-                                let tokens = Tokens {
-                                    input: inp,
-                                    cache_write_unknown: cw,
-                                    cache_read: cr,
-                                    output: out,
-                                    reasoning: thought.min(out),
-                                    ..Tokens::default()
-                                };
-                                let m = model.as_deref().unwrap_or("unknown");
-                                record_request(
-                                    &mut s,
-                                    &mut tr,
-                                    &mut total,
-                                    m,
-                                    effort.as_deref(),
-                                    &tokens,
-                                    ts,
-                                    ln,
-                                    cx,
+                            if is_poll_tool(&name, args) {
+                                *tr.polls.entry(name.clone()).or_default() += 1;
+                            }
+                            if !call_id.is_empty() {
+                                pending_calls.insert(
+                                    call_id,
+                                    PendingCall {
+                                        name,
+                                        ts,
+                                        url,
+                                        read,
+                                        query,
+                                        subagent_type,
+                                        workflow_cwd,
+                                    },
                                 );
-                                has_requests = true;
                             }
                         }
-                        if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
-                            active += (lt - st).max(0);
-                            timed += 1;
-                            tr.intervals.push((st, lt.max(st)));
+                        "tool_call_update" => {
+                            let status = u.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                            if !matches!(
+                                status,
+                                "completed" | "failed" | "error" | "cancelled" | "canceled"
+                            ) {
+                                continue;
+                            }
+                            let call_id = u
+                                .get("toolCallId")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .to_string();
+                            if !call_id.is_empty() && !completed_calls.insert(call_id.clone()) {
+                                continue;
+                            }
+                            let pc = if !call_id.is_empty() {
+                                pending_calls.remove(&call_id)
+                            } else {
+                                None
+                            };
+                            let pc = pc.unwrap_or_else(|| {
+                                // Never fall back to `title`, which may carry file paths or shell args.
+                                let name = u
+                                    .get("name")
+                                    .or_else(|| u.get("kind"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("unknown")
+                                    .to_string();
+                                s.tools.entry(name.clone()).or_default().calls += 1;
+                                PendingCall {
+                                    name,
+                                    ts: None,
+                                    url: None,
+                                    read: false,
+                                    query: false,
+                                    subagent_type: None,
+                                    workflow_cwd: None,
+                                }
+                            });
+                            let body = acp_update_output_text(u);
+                            if pc.name == "invoke_subagent"
+                                && let Some(cid) = extract_subagent_conversation_id(&body)
+                            {
+                                push_child(
+                                    &mut children,
+                                    id,
+                                    ChildSpawn {
+                                        conversation_id: cid,
+                                        mechanism: "antigravity-subagent".into(),
+                                        agent_type: pc.subagent_type.clone(),
+                                        raw_cwd: None,
+                                    },
+                                );
+                            } else if pc.name == "run_workflow" {
+                                push_workflow_children(&mut children, id, &body, &pc.workflow_cwd);
+                            }
+                            let chars = body.chars().count() as u64;
+                            if pc.read {
+                                reads.result_chars += chars;
+                            }
+                            let exit_code = (pc.name == "run_command")
+                                .then(|| command_exit_code(&body))
+                                .flatten();
+                            let no_hit = pc.query && exit_code == Some(1);
+                            if no_hit {
+                                arch.no_hit();
+                            }
+                            let is_err = !no_hit
+                                && (matches!(status, "failed" | "error")
+                                    || exit_code.is_some_and(|c| c != 0));
+                            let stat = s.tools.entry(pc.name.clone()).or_default();
+                            stat.results += 1;
+                            if is_err {
+                                stat.errors += 1;
+                            }
+                            if let Some(lat) = pc.ts.zip(ts).map(|(a, b)| (b - a).max(0) as u64) {
+                                stat.latency_ms_total += lat;
+                                stat.latency_ms_max = stat.latency_ms_max.max(lat);
+                            }
+                            stat.result_chars_total += chars;
+                            stat.result_chars_max = stat.result_chars_max.max(chars);
+                            tr.outcomes.push((is_err, ln));
+                            if chars >= cx.large_output_chars {
+                                tr.large_outputs.push((pc.name.clone(), chars, ln));
+                            }
+                            if let Some(u_url) = &pc.url {
+                                if u_url == "(web-search)" {
+                                    let st = if is_err {
+                                        classify_web_error(&body)
+                                    } else {
+                                        "ok".into()
+                                    };
+                                    *s.web
+                                        .entry("(web-search)".into())
+                                        .or_default()
+                                        .entry(st)
+                                        .or_default() += 1;
+                                } else if let Some(host) = host_of(u_url) {
+                                    let st = if is_err {
+                                        classify_web_error(&body)
+                                    } else {
+                                        "ok-no-status".into()
+                                    };
+                                    *s.web.entry(host).or_default().entry(st).or_default() += 1;
+                                }
+                            }
                         }
+                        _ => {}
                     }
-                } else if let Some(err) = p.error.as_ref() {
-                    let msg = err
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| err.to_string());
-                    let (key, rl_kind) =
-                        classify_error_message(&msg).unwrap_or_else(|| ("rpc_error".into(), None));
-                    *s.api_errors.entry(key).or_default() += 1;
-                    tr.api_error_lines.push(ln);
-                    if let Some(rl) = rl_kind {
-                        s.rate_limits.limit_errors += 1;
-                        tr.rate_limit_lines.push(ln);
-                        *s.rate_limits.limit_types.entry(rl).or_default() += 1;
-                    }
-                    if let Some(req_key) = p.id.as_ref().and_then(json_id_key)
-                        && prompt_ids.remove(&req_key)
-                    {
-                        if let Some(t) = ts {
-                            last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                }
+                ("agent", None) => {
+                    if let Some(res) = p.result.as_ref() {
+                        if let Some(opts) = res.get("configOptions").and_then(|v| v.as_array()) {
+                            for opt in opts {
+                                let oid = opt.get("id").and_then(|v| v.as_str());
+                                let cur = opt.get("currentValue").and_then(|v| v.as_str());
+                                match (oid, cur) {
+                                    (Some("model"), Some(m)) if model.is_none() => {
+                                        let (base, eff) = split_model_effort(m);
+                                        model = Some(base);
+                                        if effort.is_none() && eff.is_some() {
+                                            effort = eff;
+                                        }
+                                    }
+                                    (Some("thought_level" | "effort"), Some(e))
+                                        if effort.is_none() =>
+                                    {
+                                        effort = Some(e.to_string());
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                        if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
-                            active += (lt - st).max(0);
-                            timed += 1;
-                            tr.intervals.push((st, lt.max(st)));
+                        let req_key = p.id.as_ref().and_then(json_id_key);
+                        let is_prompt_res =
+                            req_key.as_deref().is_some_and(|k| prompt_ids.remove(k))
+                                || res.get("stopReason").is_some()
+                                || res.get("usage").is_some();
+                        if is_prompt_res {
+                            if let Some(t) = ts {
+                                last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                                tr.times.push(t);
+                            }
+                            if let Some(sr) = res.get("stopReason").and_then(|v| v.as_str())
+                                && matches!(sr, "cancelled" | "canceled" | "interrupted")
+                            {
+                                s.aborts += 1;
+                            }
+                            if let Some(u) = res.get("usage") {
+                                let inp =
+                                    u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let cr = u
+                                    .get("cachedReadTokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let cw = u
+                                    .get("cachedWriteTokens")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(0);
+                                let out =
+                                    u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                let thought =
+                                    u.get("thoughtTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                                if inp > 0 || cr > 0 || cw > 0 || out > 0 {
+                                    let tokens = Tokens {
+                                        input: inp,
+                                        cache_write_unknown: cw,
+                                        cache_read: cr,
+                                        output: out,
+                                        reasoning: thought.min(out),
+                                        ..Tokens::default()
+                                    };
+                                    let m = model.as_deref().unwrap_or("unknown");
+                                    record_acp_turn_usage(
+                                        &mut s,
+                                        &mut total,
+                                        m,
+                                        effort.as_deref(),
+                                        &tokens,
+                                        ts,
+                                        cx,
+                                    );
+                                    has_requests = true;
+                                }
+                            }
+                            if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
+                                active += (lt - st).max(0);
+                                timed += 1;
+                                tr.intervals.push((st, lt.max(st)));
+                            }
+                        }
+                    } else if let Some(err) = p.error.as_ref() {
+                        let msg = err
+                            .get("message")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| err.to_string());
+                        let (key, rl_kind) = classify_error_message(&msg)
+                            .unwrap_or_else(|| ("rpc_error".into(), None));
+                        *s.api_errors.entry(key).or_default() += 1;
+                        tr.api_error_lines.push(ln);
+                        if let Some(rl) = rl_kind {
+                            s.rate_limits.limit_errors += 1;
+                            tr.rate_limit_lines.push(ln);
+                            *s.rate_limits.limit_types.entry(rl).or_default() += 1;
+                        }
+                        if let Some(req_key) = p.id.as_ref().and_then(json_id_key)
+                            && prompt_ids.remove(&req_key)
+                        {
+                            if let Some(t) = ts {
+                                last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                            }
+                            if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
+                                active += (lt - st).max(0);
+                                timed += 1;
+                                tr.intervals.push((st, lt.max(st)));
+                            }
                         }
                     }
                 }
+                _ => {}
             }
-            _ => {}
         }
-    }
 
-    if let (Some(st), Some(lt)) = (turn_start, last_ts) {
-        active += (lt - st).max(0);
-        timed += 1;
-        tr.intervals.push((st, lt.max(st)));
-    } else if turn_start.is_some() {
-        s.open_turns += 1;
+        if let (Some(st), Some(lt)) = (turn_start, last_ts) {
+            active += (lt - st).max(0);
+            timed += 1;
+            tr.intervals.push((st, lt.max(st)));
+        } else if turn_start.is_some() {
+            s.open_turns += 1;
+        }
     }
 
     s.set_span(start, end);
@@ -2233,6 +2349,10 @@ pub fn parse_acp_transcript(
     s.archive = Some(arch.finish());
     if has_requests {
         s.total = Some(total);
+        s.notes.push(
+            "ACP session/prompt result.usage aggregates tokens per turn rather than per model request; max_prompt_tokens comes from usage_update"
+                .into(),
+        );
     }
     s.finish_cost(
         "API-equivalent estimate: per-turn ACP tokens x pricing.toml (unlisted models stay unknown)",
@@ -2246,6 +2366,40 @@ pub fn parse_acp_transcript(
         trace: tr,
         children,
     }
+}
+
+/// Records an ACP `session/prompt` turn-level usage aggregate without treating
+/// the cumulative multi-step sum as a single request's prompt size (preventing
+/// bogus `max_prompt_tokens`, `near-context-window`, or long-context tier hits).
+fn record_acp_turn_usage(
+    s: &mut Session,
+    total: &mut Acc,
+    model: &str,
+    effort: Option<&str>,
+    tokens: &Tokens,
+    ts: Option<i64>,
+    cx: &Ctx,
+) {
+    if let Some(w) = cx.pricing.model(model).and_then(|m| m.context_window) {
+        s.context_window = Some(s.context_window.map_or(w, |c| c.max(w)));
+    }
+    // Pass prompt=0 so the multi-request turn sum never falsely crosses a
+    // single-request long-context pricing threshold.
+    let cost = cx.pricing.request_cost(model, tokens, 0, 1.0);
+    total.add_request(tokens, cost);
+    s.by_model
+        .entry(model.to_string())
+        .or_default()
+        .add_request(tokens, cost);
+    let eff = effort.unwrap_or("unknown");
+    s.by_effort
+        .entry(eff.to_string())
+        .or_default()
+        .add_request(tokens, cost);
+    let d = ts
+        .map(|t| day(t, cx.tz))
+        .unwrap_or_else(|| "unknown".into());
+    s.by_day.entry(d).or_default().add_request(tokens, cost);
 }
 
 /// Reconstructs an Antigravity session from T3's
@@ -2992,10 +3146,15 @@ mod tests {
             // Duplicate terminal update for c1 must be ignored.
             r#"{"at":"2026-12-25T19:46:52.100Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","status":"failed","content":[{"content":{"text":"Command exited with code 101.\nfailed"}}]}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
             r#"{"at":"2026-12-25T19:46:53.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"invoke_subagent","args":{"TypeName":"self"}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            // Standard ACP tool_call without `name`: must fall back to `kind`, NEVER `title` (privacy).
+            r#"{"at":"2026-12-25T19:46:53.500Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c3","kind":"read","title":"Read /Users/alice/SECRET-TOKEN.txt"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:53.600Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c3","kind":"read","title":"Read /Users/alice/SECRET-TOKEN.txt","status":"completed"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
             format!(
                 r#"{{"at":"2026-12-25T19:46:54.000Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"c2","name":"invoke_subagent","status":"completed","content":[{{"content":{{"text":"{{\"conversationId\": \"{u_child}\"}}"}}}}]}}}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}}"#
             ),
-            r#"{"at":"2026-12-25T19:47:00.000Z","dir":"agent","payload":{"id":3,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":10000,"cachedWriteTokens":0,"inputTokens":2000,"outputTokens":500,"thoughtTokens":200,"totalTokens":12500}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            // Large multi-step turn aggregate (1.5M cachedRead) must NOT overwrite usage_update max_prompt_tokens (50k)
+            // or falsely trigger near-context-window.
+            r#"{"at":"2026-12-25T19:47:00.000Z","dir":"agent","payload":{"id":3,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":1500000,"cachedWriteTokens":0,"inputTokens":2000,"outputTokens":500,"thoughtTokens":200,"totalTokens":1502500}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
         ]
         .join("\n");
 
@@ -3026,11 +3185,15 @@ mod tests {
         assert_eq!(p.session.turns, Some(1));
         assert_eq!(p.session.active_ms, Some(12_000));
         assert_eq!(p.session.context_window, Some(1_048_576));
+        // max_prompt_tokens stays 50,000 from usage_update, NOT 1,502,000 turn sum.
         assert_eq!(p.session.max_prompt_tokens, Some(50_000));
+        assert!(p.trace.near_context.is_empty());
+        assert!(p.session.tools.contains_key("read"));
+        assert!(!p.session.tools.keys().any(|k| k.contains("SECRET-TOKEN")));
         let tot = p.session.total.as_ref().unwrap();
         assert_eq!(tot.requests, 1);
         assert_eq!(tot.tokens.input, 2000);
-        assert_eq!(tot.tokens.cache_read, 10_000);
+        assert_eq!(tot.tokens.cache_read, 1_500_000);
         assert_eq!(tot.tokens.output, 500);
         assert_eq!(tot.tokens.reasoning, 200);
         assert!(p.session.by_effort.contains_key("high"));

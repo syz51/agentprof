@@ -480,15 +480,22 @@ fn clean_strings(v: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Lexically normalizes `.` and `..` without hitting the filesystem.
+/// Lexically normalizes `.` and `..` without hitting the filesystem,
+/// preserving leading `..` components on relative paths.
 pub fn normalize_lexical(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for c in path.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
+            Component::ParentDir => match out.components().next_back() {
+                Some(Component::Normal(_)) => {
+                    out.pop();
+                }
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                Some(Component::ParentDir | Component::CurDir) | None => {
+                    out.push(Component::ParentDir);
+                }
+            },
             other => out.push(other),
         }
     }
@@ -842,23 +849,29 @@ impl ProjectMatcher {
                 continue;
             };
             let mut comps = rest.split('/');
-            let Some(repo_dir) = comps.next() else {
+            let Some(first) = comps.next() else {
                 continue;
             };
-            let Some(wt_dir) = comps.next() else {
-                continue;
-            };
-            // 1. Canonical host-owner-repo slug match (works even after the
-            //    ephemeral worktree directory has been deleted).
-            if let Some(slug) = &self.remote_slug
-                && repo_dir.eq_ignore_ascii_case(slug)
+            let second = comps.next();
+            // 1. Canonical host-owner-repo slug match on `<wr>/<slug>/<wt>`
+            //    (works even after the ephemeral worktree directory has been deleted).
+            if second.is_some()
+                && let Some(slug) = &self.remote_slug
+                && first.eq_ignore_ascii_case(slug)
             {
                 return true;
             }
-            // 2. Live worktree `.git` file pointing into `<root>/.git/worktrees/...`.
-            let wt_path = Path::new(wr).join(repo_dir).join(wt_dir);
-            if self.points_to_repo_git(&wt_path) {
+            // 2. Live worktree `.git` file pointing into `<root>/.git/worktrees/...`,
+            //    supporting both one-level `<wr>/<wt>` and two-level `<wr>/<repo>/<wt>`.
+            let one_level = Path::new(wr).join(first);
+            if self.points_to_repo_git(&one_level) {
                 return true;
+            }
+            if let Some(wt_dir) = second {
+                let two_level = one_level.join(wt_dir);
+                if self.points_to_repo_git(&two_level) {
+                    return true;
+                }
             }
         }
         false
@@ -1135,6 +1148,15 @@ enabled = true
         )
         .unwrap();
 
+        // Live one-level worktree `<wr>/<wt>` (and a subdir inside it).
+        let one_level_wt = wt_root.join("flat-wt");
+        std::fs::create_dir_all(&one_level_wt).unwrap();
+        std::fs::write(
+            one_level_wt.join(".git"),
+            format!("gitdir: {}\n", repo.join(".git/worktrees/t3-abc").display()),
+        )
+        .unwrap();
+
         let m = ProjectMatcher::new(&repo.to_string_lossy(), std::slice::from_ref(&wt_root));
         assert!(m.matches(&repo.to_string_lossy()));
         assert!(m.matches(&repo.join("sub").to_string_lossy()));
@@ -1146,8 +1168,11 @@ enabled = true
                     .to_string_lossy()
             )
         );
-        // Live T3 worktree matched via `.git` gitdir pointer.
+        // Live two-level T3 worktree matched via `.git` gitdir pointer.
         assert!(m.matches(&live_wt.to_string_lossy()));
+        // Live one-level worktree and subdirectory matched via `.git` gitdir pointer.
+        assert!(m.matches(&one_level_wt.to_string_lossy()));
+        assert!(m.matches(&one_level_wt.join("src").to_string_lossy()));
         // Unrelated repo must NOT match.
         assert!(
             !m.matches(
@@ -1156,5 +1181,19 @@ enabled = true
                     .to_string_lossy()
             )
         );
+    }
+
+    #[test]
+    fn normalize_lexical_preserves_leading_parent_dirs() {
+        assert_eq!(
+            normalize_lexical(Path::new("../foo/bar/../cockpit-paths.toml")),
+            PathBuf::from("../foo/cockpit-paths.toml")
+        );
+        assert_eq!(
+            normalize_lexical(Path::new("../../a/b")),
+            PathBuf::from("../../a/b")
+        );
+        assert_eq!(normalize_lexical(Path::new("/a/../b")), PathBuf::from("/b"));
+        assert_eq!(normalize_lexical(Path::new("/../b")), PathBuf::from("/b"));
     }
 }

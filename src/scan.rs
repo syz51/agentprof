@@ -462,9 +462,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         /// `(t3_thread_id, exclusive)`: `exclusive` is true when that T3 thread
         /// links to no other native session or provider.
         fallback_thread: Option<(String, bool)>,
-        /// Headless ACP JSON-RPC transcript file, used as a fallback when no
-        /// native brain `transcript.jsonl` exists on disk.
-        acp_path: Option<PathBuf>,
+        /// Headless ACP JSON-RPC transcript files sharing this session id, used
+        /// as a fallback when no native brain `transcript.jsonl` exists on disk.
+        acp_paths: Vec<PathBuf>,
         depth: u64,
     }
     let mut ag_seeds: BTreeMap<String, AgSeed> = BTreeMap::new();
@@ -525,7 +525,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                                 title: t.session.title.clone(),
                                 client: None,
                                 fallback_thread: fallback,
-                                acp_path: None,
+                                acp_paths: Vec::new(),
                                 depth: 0,
                             });
                     }
@@ -563,7 +563,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                             title: t.session.title.clone(),
                             client: None,
                             fallback_thread: fallback,
-                            acp_path: None,
+                            acp_paths: Vec::new(),
                             depth: 1,
                         });
                 }
@@ -1047,15 +1047,13 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
 
     // Seed from headless ACP transcripts (e.g. $BOARD_HOME/state/transcripts/run-*.jsonl).
     for af in &ag_index.acp_files {
-        let bytes = match std::fs::read(&af.path) {
-            Ok(b) => b,
+        let acp_meta = match antigravity::peek_acp_meta_file(&af.path) {
+            Ok(m) => m,
             Err(_) => {
                 ag_stats.unreadable_files += 1;
                 continue;
             }
         };
-        let (text, _bad_utf8) = claude::utf8_lines(bytes);
-        let acp_meta = antigravity::peek_acp_meta(&text);
         if !acp_meta.is_acp {
             continue;
         }
@@ -1090,8 +1088,8 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 if e.client.is_none() {
                     e.client = Some(af.client.clone());
                 }
-                if e.acp_path.is_none() {
-                    e.acp_path = Some(af.path.clone());
+                if !e.acp_paths.contains(&af.path) {
+                    e.acp_paths.push(af.path.clone());
                 }
             })
             .or_insert_with(|| AgSeed {
@@ -1104,7 +1102,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 title: acp_meta.title,
                 client: Some(af.client.clone()),
                 fallback_thread: None,
-                acp_path: Some(af.path.clone()),
+                acp_paths: vec![af.path.clone()],
                 depth: 0,
             });
     }
@@ -1132,18 +1130,30 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             }
             continue;
         }
-        if let Some(sum) = &entry.summary {
-            let Some(matched_cwd) = sum
-                .workspace_paths
+        let matched_cwd = if let Some(sum) = &entry.summary
+            && !sum.workspace_paths.is_empty()
+        {
+            sum.workspace_paths
                 .iter()
                 .find(|p| project_matcher.matches(p))
                 .cloned()
-            else {
-                continue;
-            };
-            let (role, parent_id, spawn, depth) = match &sum.parent_id {
+        } else {
+            // No conversation_summaries.db entry (or empty workspace_uris):
+            // stream-probe explicit cwd signals in transcript.jsonl.
+            antigravity::extract_transcript_cwd_file(&entry.path)
+                .filter(|cwd| project_matcher.matches(cwd))
+        };
+        let Some(matched_cwd) = matched_cwd else {
+            continue;
+        };
+        let (role, parent_id, spawn, depth) =
+            match entry.summary.as_ref().and_then(|s| s.parent_id.as_ref()) {
                 Some(pid) => {
-                    let d = sum.nesting_depth.unwrap_or(1);
+                    let d = entry
+                        .summary
+                        .as_ref()
+                        .and_then(|s| s.nesting_depth)
+                        .unwrap_or(1);
                     (
                         "subagent".to_string(),
                         Some(pid.clone()),
@@ -1157,50 +1167,22 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 }
                 None => ("main".to_string(), None, None, 0),
             };
-            ag_seeds.insert(
-                conv_id.clone(),
-                AgSeed {
-                    id: conv_id.clone(),
-                    role,
-                    parent_id,
-                    spawn,
-                    match_basis: "cwd".into(),
-                    raw_cwd: Some(matched_cwd),
-                    title: sum.title.clone(),
-                    client: entry.client.clone(),
-                    fallback_thread: None,
-                    acp_path: None,
-                    depth,
-                },
-            );
-        } else {
-            // No conversation_summaries.db entry for this conversation: probe
-            // explicit cwd signals in transcript.jsonl.
-            let Ok(bytes) = std::fs::read(&entry.path) else {
-                continue;
-            };
-            let (text, _) = claude::utf8_lines(bytes);
-            if let Some(cwd) = antigravity::extract_transcript_cwd(&text)
-                && project_matcher.matches(&cwd)
-            {
-                ag_seeds.insert(
-                    conv_id.clone(),
-                    AgSeed {
-                        id: conv_id.clone(),
-                        role: "main".into(),
-                        parent_id: None,
-                        spawn: None,
-                        match_basis: "cwd".into(),
-                        raw_cwd: Some(cwd),
-                        title: None,
-                        client: entry.client.clone(),
-                        fallback_thread: None,
-                        acp_path: None,
-                        depth: 0,
-                    },
-                );
-            }
-        }
+        ag_seeds.insert(
+            conv_id.clone(),
+            AgSeed {
+                id: conv_id.clone(),
+                role,
+                parent_id,
+                spawn,
+                match_basis: "cwd".into(),
+                raw_cwd: Some(matched_cwd),
+                title: entry.summary.as_ref().and_then(|s| s.title.clone()),
+                client: entry.client.clone(),
+                fallback_thread: None,
+                acp_paths: Vec::new(),
+                depth,
+            },
+        );
     }
 
     let mut ag_cov = json!({"present": false});
@@ -1218,10 +1200,13 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         // discovered from its parent transcript is always parsed after its parent
         // and gets accurate `agent_type` and nested `depth`. Remaining seeded
         // subagents (whose parent rotated) are then drained in parent-before-child
-        // order.
+        // order. If a child was eagerly seeded as `main` (e.g. via cwd header)
+        // before its parent was processed, its queued or already-emitted session
+        // is retroactively linked to the parent.
         let mut queue: VecDeque<AgSeed> = VecDeque::new();
         let mut pending_subs: BTreeMap<String, AgSeed> = BTreeMap::new();
         let mut emitted: HashSet<String> = HashSet::new();
+        let mut emitted_idx: HashMap<String, usize> = HashMap::new();
         for (id, seed) in ag_seeds {
             if seed.role == "main" {
                 queue.push_back(seed);
@@ -1229,7 +1214,6 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 pending_subs.insert(id, seed);
             }
         }
-        let (mut main, mut sub) = (0u64, 0u64);
         let mut by_basis = BTreeMap::<String, u64>::new();
         let mut status = BTreeMap::<String, u64>::new();
 
@@ -1293,25 +1277,34 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                     }
                 }
             }
-            if parsed.is_none()
-                && let Some(acp_path) = &seed.acp_path
-            {
-                match std::fs::read(acp_path) {
-                    Ok(bytes) => {
-                        let (text, bad_utf8) = claude::utf8_lines(bytes);
-                        ag_stats.invalid_utf8_lines += bad_utf8;
-                        parsed = Some(antigravity::parse_acp_transcript(
-                            &seed.id,
-                            acp_path,
-                            &text,
-                            meta.clone(),
-                            &ag_cx,
-                            &mut ag_stats,
-                        ));
+            if parsed.is_none() && !seed.acp_paths.is_empty() {
+                let mut acp_paths = seed.acp_paths.clone();
+                acp_paths.sort();
+                let mut loaded: Vec<(PathBuf, String)> = Vec::new();
+                for p in acp_paths {
+                    match std::fs::read(&p) {
+                        Ok(bytes) => {
+                            let (text, bad_utf8) = claude::utf8_lines(bytes);
+                            ag_stats.invalid_utf8_lines += bad_utf8;
+                            loaded.push((p, text));
+                        }
+                        Err(_) => {
+                            ag_stats.unreadable_files += 1;
+                        }
                     }
-                    Err(_) => {
-                        ag_stats.unreadable_files += 1;
-                    }
+                }
+                if !loaded.is_empty() {
+                    let segs: Vec<(&Path, &str)> = loaded
+                        .iter()
+                        .map(|(p, t)| (p.as_path(), t.as_str()))
+                        .collect();
+                    parsed = Some(antigravity::parse_acp_transcripts(
+                        &seed.id,
+                        &segs,
+                        meta.clone(),
+                        &ag_cx,
+                        &mut ag_stats,
+                    ));
                 }
             }
             if parsed.is_none()
@@ -1327,17 +1320,76 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                 }
             }
             let Some(p) = parsed else { continue };
+            let session_idx = sessions.len();
+            emitted_idx.insert(seed.id.clone(), session_idx);
+            *by_basis.entry(p.session.match_basis.clone()).or_default() += 1;
+            if let Some(tr) = &p.session.transcript {
+                *status.entry(tr.status.clone()).or_default() += 1;
+            }
+            traces.insert(p.session.key(), p.trace);
+            sessions.push(p.session);
+
+            // Re-read this parent's current depth (in case it was itself promoted
+            // to a subagent retroactively before its children are linked).
+            let parent_depth = sessions[session_idx]
+                .spawn
+                .as_ref()
+                .and_then(|sp| sp.depth)
+                .unwrap_or(seed.depth);
+
             for child in p.children {
-                if emitted.contains(&child.conversation_id) {
-                    continue;
-                }
-                let child_depth = seed.depth + 1;
+                let child_depth = parent_depth + 1;
                 let child_client = ag_index
                     .transcripts
                     .get(&child.conversation_id)
                     .and_then(|e| e.client.clone())
                     .or_else(|| seed.client.clone());
-                if let Some(mut existing) = pending_subs.remove(&child.conversation_id) {
+
+                if let Some(&existing_idx) = emitted_idx.get(&child.conversation_id) {
+                    // Child was already emitted earlier as an eager cwd-seeded `main`:
+                    // retroactively link it to this parent.
+                    let cs = &mut sessions[existing_idx];
+                    if cs.role == "main" || cs.parent_id.is_none() {
+                        cs.role = "subagent".into();
+                        cs.parent_id = Some(seed.id.clone());
+                        cs.spawn = Some(Spawn {
+                            mechanism: child.mechanism,
+                            agent_type: child
+                                .agent_type
+                                .or_else(|| cs.spawn.as_ref().and_then(|sp| sp.agent_type.clone())),
+                            depth: Some(child_depth),
+                        });
+                        if cs.cwd.is_none() {
+                            cs.cwd = child
+                                .raw_cwd
+                                .as_deref()
+                                .or(seed.raw_cwd.as_deref())
+                                .map(tilde);
+                        }
+                    }
+                    continue;
+                }
+                if emitted.contains(&child.conversation_id) {
+                    continue;
+                }
+                if let Some(queued) = queue.iter_mut().find(|q| q.id == child.conversation_id) {
+                    queued.role = "subagent".into();
+                    queued.parent_id = Some(seed.id.clone());
+                    queued.depth = child_depth;
+                    queued.spawn = Some(Spawn {
+                        mechanism: child.mechanism,
+                        agent_type: child
+                            .agent_type
+                            .or_else(|| queued.spawn.as_ref().and_then(|s| s.agent_type.clone())),
+                        depth: Some(child_depth),
+                    });
+                    if queued.raw_cwd.is_none() {
+                        queued.raw_cwd = child.raw_cwd.or_else(|| seed.raw_cwd.clone());
+                    }
+                    if queued.client.is_none() {
+                        queued.client = child_client;
+                    }
+                } else if let Some(mut existing) = pending_subs.remove(&child.conversation_id) {
                     existing.parent_id = Some(seed.id.clone());
                     existing.depth = child_depth;
                     existing.spawn = Some(Spawn {
@@ -1369,22 +1421,19 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                         title: None,
                         client: child_client,
                         fallback_thread: None,
-                        acp_path: None,
+                        acp_paths: Vec::new(),
                         depth: child_depth,
                     });
                 }
             }
-            if p.session.role == "main" {
+        }
+        let (mut main, mut sub) = (0u64, 0u64);
+        for s in sessions.iter().filter(|s| s.source == "antigravity") {
+            if s.role == "main" {
                 main += 1;
             } else {
                 sub += 1;
             }
-            *by_basis.entry(p.session.match_basis.clone()).or_default() += 1;
-            if let Some(tr) = &p.session.transcript {
-                *status.entry(tr.status.clone()).or_default() += 1;
-            }
-            traces.insert(p.session.key(), p.trace);
-            sessions.push(p.session);
         }
         ag_cov = json!({
             "present": true,
