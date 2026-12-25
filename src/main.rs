@@ -4,6 +4,7 @@ mod antigravity;
 mod archive;
 mod billing;
 mod claude;
+mod cockpit;
 mod codex;
 mod detect;
 mod pricing;

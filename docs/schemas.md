@@ -16,7 +16,7 @@ One JSON object per line. The fields:
 | `match_basis` | string | See [Selection](configuration.md#selection). |
 | `cwd` | string or null | Working directory, with the home directory shown as `~`. |
 | `title` | string or null | Only with `--include-titles`. |
-| `client` | string or null | Claude `entrypoint` or Codex `originator`. |
+| `client` | string or null | Claude `entrypoint`, Codex `originator`, or Antigravity/ACP cockpit entrypoint (e.g. `antigravity-cli`, `agent-board`, `t3-code`, `orca`, `antigravity-acp`). |
 | `start`, `end` | RFC 3339 or null | First and last record. |
 | `wall_ms` | integer or null | `end - start`. Null when either is unknown. |
 | `active_ms` | integer or null | See [Time](#time). |

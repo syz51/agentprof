@@ -18,6 +18,7 @@ use serde_json::json;
 use crate::antigravity;
 use crate::billing;
 use crate::claude;
+use crate::cockpit;
 use crate::codex;
 use crate::detect::{self, Finding, Thresholds, Trace};
 use crate::pricing::Pricing;
@@ -58,12 +59,15 @@ pub struct ScanArgs {
     /// Codex rollout directory, searched for a thread's earlier segments [default: ~/.codex/sessions]
     #[arg(long)]
     pub codex_sessions: Option<PathBuf>,
-    /// T3 Code state database [default: ~/.t3/userdata/statev2.sqlite]
+    /// T3 Code state database [default: enabled t3 cockpit in cockpit-paths.toml, else optional ~/.t3/userdata/statev2.sqlite]
     #[arg(long)]
     pub t3_db: Option<PathBuf>,
-    /// Antigravity provider directory [default: ~/.t3/userdata/providers/antigravity]
+    /// Antigravity provider directory override (disables cockpit-paths.toml / default multi-root discovery)
     #[arg(long)]
     pub antigravity_dir: Option<PathBuf>,
+    /// Layer-3 cockpit path registry [default: ~/.config/agents/cockpit-paths.toml; falls back when absent]
+    #[arg(long)]
+    pub cockpit_paths: Option<PathBuf>,
     /// API-routing log [default: ~/.local/state/claude-api/decisions.jsonl]
     #[arg(long)]
     pub billing_log: Option<PathBuf>,
@@ -128,6 +132,7 @@ struct AgentprofTable {
     codex_sessions: Option<PathBuf>,
     t3_db: Option<PathBuf>,
     antigravity_dir: Option<PathBuf>,
+    cockpit_paths: Option<PathBuf>,
     billing_log: Option<PathBuf>,
     pricing: Option<PathBuf>,
     archive_roots: Option<Vec<String>>,
@@ -167,8 +172,10 @@ struct Inputs {
     codex_db: PathBuf,
     codex_archive: PathBuf,
     codex_sessions: PathBuf,
-    t3_db: PathBuf,
-    antigravity_dir: PathBuf,
+    t3_db: Option<PathBuf>,
+    antigravity_dir: Option<PathBuf>,
+    cockpit: cockpit::Registry,
+    cockpit_env: cockpit::Env,
     billing_log: PathBuf,
     pricing: Option<PathBuf>,
     tz: TimeZone,
@@ -255,6 +262,12 @@ fn resolve(a: &ScanArgs) -> Result<Inputs> {
         .or(rel(ap.out))
         .context("no --out given and research.toml sets no [agentprof] out")?;
     let h = home();
+    let cockpit_env = cockpit::Env::from_process();
+    let explicit_cockpit = a.cockpit_paths.clone().or(rel(ap.cockpit_paths));
+    let cockpit_reg = cockpit::Registry::load(explicit_cockpit.as_deref(), &cockpit_env)?;
+    let explicit_t3_db = a.t3_db.clone().or(rel(ap.t3_db));
+    let t3_db = explicit_t3_db.or_else(|| cockpit_reg.default_t3_db(&cockpit_env));
+    let antigravity_dir = a.antigravity_dir.clone().or(rel(ap.antigravity_dir));
     let tz_name = a.timezone.clone().or(cfg.project.timezone);
     let (tz, tz_name) = match tz_name {
         Some(n) => (
@@ -291,16 +304,10 @@ fn resolve(a: &ScanArgs) -> Result<Inputs> {
             .clone()
             .or(rel(ap.codex_sessions))
             .unwrap_or(h.join(".codex/sessions")),
-        t3_db: a
-            .t3_db
-            .clone()
-            .or(rel(ap.t3_db))
-            .unwrap_or(h.join(".t3/userdata/statev2.sqlite")),
-        antigravity_dir: a
-            .antigravity_dir
-            .clone()
-            .or(rel(ap.antigravity_dir))
-            .unwrap_or(h.join(".t3/userdata/providers/antigravity")),
+        t3_db,
+        antigravity_dir,
+        cockpit: cockpit_reg,
+        cockpit_env,
         billing_log: a
             .billing_log
             .clone()
@@ -401,28 +408,45 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     let mut sessions: Vec<Session> = Vec::new();
     let mut traces: HashMap<String, Trace> = HashMap::new();
 
+    inputs.insert(
+        "cockpit_paths",
+        json!({
+            "path": display_path(&inp.cockpit.base_path),
+            "source": inp.cockpit.source,
+            "overlay": inp.cockpit.overlay_path.as_deref().map(display_path),
+            "enabled_cockpits": inp.cockpit.enabled_cockpit_ids(),
+        }),
+    );
+
     // ---- T3 first: its links widen the Claude, Codex and Antigravity selections.
     let mut t3_absent: Option<String> = None;
-    let (t3_conn, t3data) = if inp.t3_db.is_file() {
-        let (conn, mode) = t3::open(&inp.t3_db)?;
-        inputs.insert(
-            "t3_db",
-            json!({"path": display_path(&inp.t3_db), "open": mode}),
-        );
-        let d = t3::load(&conn, inp.t3_project.as_deref(), root, a.include_titles)?;
-        if d.is_none() {
-            t3_absent = Some(format!(
-                "no T3 project has workspace root {}; pass --t3-project to choose one",
-                tilde(root)
-            ));
+    let (t3_conn, t3data) = match &inp.t3_db {
+        Some(t3_db_path) if t3_db_path.is_file() => {
+            let (conn, mode) = t3::open(t3_db_path)?;
+            inputs.insert(
+                "t3_db",
+                json!({"path": display_path(t3_db_path), "open": mode}),
+            );
+            let d = t3::load(&conn, inp.t3_project.as_deref(), root, a.include_titles)?;
+            if d.is_none() {
+                t3_absent = Some(format!(
+                    "no T3 project has workspace root {}; pass --t3-project to choose one",
+                    tilde(root)
+                ));
+            }
+            (Some(conn), d)
         }
-        (Some(conn), d)
-    } else {
-        inputs.insert(
-            "t3_db",
-            json!({"path": display_path(&inp.t3_db), "open": "absent"}),
-        );
-        (None, None)
+        Some(t3_db_path) => {
+            inputs.insert(
+                "t3_db",
+                json!({"path": display_path(t3_db_path), "open": "absent"}),
+            );
+            (None, None)
+        }
+        None => {
+            inputs.insert("t3_db", json!({"path": null, "open": "disabled"}));
+            (None, None)
+        }
     };
     let mut claude_linked: HashSet<String> = HashSet::new();
     let mut codex_linked: HashSet<String> = HashSet::new();
@@ -434,9 +458,13 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         match_basis: String,
         raw_cwd: Option<String>,
         title: Option<String>,
+        client: Option<String>,
         /// `(t3_thread_id, exclusive)`: `exclusive` is true when that T3 thread
         /// links to no other native session or provider.
         fallback_thread: Option<(String, bool)>,
+        /// Headless ACP JSON-RPC transcript file, used as a fallback when no
+        /// native brain `transcript.jsonl` exists on disk.
+        acp_path: Option<PathBuf>,
         depth: u64,
     }
     let mut ag_seeds: BTreeMap<String, AgSeed> = BTreeMap::new();
@@ -495,7 +523,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                                 match_basis: "t3-link".into(),
                                 raw_cwd: t.raw_cwd.clone(),
                                 title: t.session.title.clone(),
+                                client: None,
                                 fallback_thread: fallback,
+                                acp_path: None,
                                 depth: 0,
                             });
                     }
@@ -531,7 +561,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                             match_basis: "t3-link".into(),
                             raw_cwd: t.raw_cwd.clone(),
                             title: t.session.title.clone(),
+                            client: None,
                             fallback_thread: fallback,
+                            acp_path: None,
                             depth: 1,
                         });
                 }
@@ -977,20 +1009,202 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
     );
     coverage.insert("codex".into(), codex_cov);
 
-    // ---- Antigravity.
-    let ag_dir_present = inp.antigravity_dir.is_dir();
-    inputs.insert(
-        "antigravity_dir",
-        json!({"path": display_path(&inp.antigravity_dir), "present": ag_dir_present}),
-    );
-    let ag_index = if ag_dir_present {
-        antigravity::Index::build(&inp.antigravity_dir)
+    // ---- Antigravity & headless ACP transcripts.
+    let (ag_index, ag_present) = if let Some(ag_dir) = &inp.antigravity_dir {
+        let present = ag_dir.is_dir();
+        inputs.insert(
+            "antigravity_dir",
+            json!({"path": display_path(ag_dir), "present": present, "override": true}),
+        );
+        let idx = if present {
+            antigravity::Index::build(ag_dir)
+        } else {
+            antigravity::Index::default()
+        };
+        (idx, present)
     } else {
-        antigravity::Index::default()
+        let globs = inp.cockpit.active_transcript_globs(&inp.cockpit_env);
+        let excludes = inp.cockpit.exclude_paths(&inp.cockpit_env);
+        let idx = antigravity::Index::from_globs(&globs, &excludes);
+        let present = !idx.is_empty();
+        inputs.insert(
+            "antigravity_dir",
+            json!({
+                "mode": inp.cockpit.source,
+                "globs": globs
+                    .iter()
+                    .map(|g| display_path(Path::new(&g.expanded_pattern)))
+                    .collect::<Vec<_>>(),
+                "present": present,
+            }),
+        );
+        (idx, present)
     };
+
+    let worktree_roots = inp.cockpit.active_worktree_roots(&inp.cockpit_env);
+    let project_matcher = cockpit::ProjectMatcher::new(root, &worktree_roots);
     let mut ag_stats = antigravity::Stats::default();
+
+    // Seed from headless ACP transcripts (e.g. $BOARD_HOME/state/transcripts/run-*.jsonl).
+    for af in &ag_index.acp_files {
+        let bytes = match std::fs::read(&af.path) {
+            Ok(b) => b,
+            Err(_) => {
+                ag_stats.unreadable_files += 1;
+                continue;
+            }
+        };
+        let (text, _bad_utf8) = claude::utf8_lines(bytes);
+        let acp_meta = antigravity::peek_acp_meta(&text);
+        if !acp_meta.is_acp {
+            continue;
+        }
+        let Some(cwd) = acp_meta.cwd.as_deref() else {
+            continue;
+        };
+        if !project_matcher.matches(cwd) {
+            continue;
+        }
+        let id = acp_meta
+            .session_id
+            .or(acp_meta.run_id)
+            .or_else(|| {
+                af.path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_string)
+            })
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        ag_seeds
+            .entry(id.clone())
+            .and_modify(|e| {
+                if e.raw_cwd.is_none() {
+                    e.raw_cwd = Some(cwd.to_string());
+                }
+                if e.title.is_none() {
+                    e.title = acp_meta.title.clone();
+                }
+                if e.client.is_none() {
+                    e.client = Some(af.client.clone());
+                }
+                if e.acp_path.is_none() {
+                    e.acp_path = Some(af.path.clone());
+                }
+            })
+            .or_insert_with(|| AgSeed {
+                id,
+                role: "main".into(),
+                parent_id: None,
+                spawn: None,
+                match_basis: "cwd".into(),
+                raw_cwd: Some(cwd.to_string()),
+                title: acp_meta.title,
+                client: Some(af.client.clone()),
+                fallback_thread: None,
+                acp_path: Some(af.path.clone()),
+                depth: 0,
+            });
+    }
+
+    // Seed standalone / cockpit brain transcripts matching `--project` via
+    // sibling `conversation_summaries.db` or explicit cwd metadata in the
+    // transcript itself. Existing T3 / ACP seeds keep their match_basis.
+    for (conv_id, entry) in &ag_index.transcripts {
+        if let Some(existing) = ag_seeds.get_mut(conv_id) {
+            if existing.client.is_none() {
+                existing.client = entry.client.clone();
+            }
+            if let Some(sum) = &entry.summary {
+                if existing.title.is_none() {
+                    existing.title = sum.title.clone();
+                }
+                if existing.raw_cwd.is_none() {
+                    existing.raw_cwd = sum
+                        .workspace_paths
+                        .iter()
+                        .find(|p| project_matcher.matches(p))
+                        .or_else(|| sum.workspace_paths.first())
+                        .cloned();
+                }
+            }
+            continue;
+        }
+        if let Some(sum) = &entry.summary {
+            let Some(matched_cwd) = sum
+                .workspace_paths
+                .iter()
+                .find(|p| project_matcher.matches(p))
+                .cloned()
+            else {
+                continue;
+            };
+            let (role, parent_id, spawn, depth) = match &sum.parent_id {
+                Some(pid) => {
+                    let d = sum.nesting_depth.unwrap_or(1);
+                    (
+                        "subagent".to_string(),
+                        Some(pid.clone()),
+                        Some(Spawn {
+                            mechanism: "antigravity-subagent".into(),
+                            agent_type: None,
+                            depth: Some(d),
+                        }),
+                        d,
+                    )
+                }
+                None => ("main".to_string(), None, None, 0),
+            };
+            ag_seeds.insert(
+                conv_id.clone(),
+                AgSeed {
+                    id: conv_id.clone(),
+                    role,
+                    parent_id,
+                    spawn,
+                    match_basis: "cwd".into(),
+                    raw_cwd: Some(matched_cwd),
+                    title: sum.title.clone(),
+                    client: entry.client.clone(),
+                    fallback_thread: None,
+                    acp_path: None,
+                    depth,
+                },
+            );
+        } else {
+            // No conversation_summaries.db entry for this conversation: probe
+            // explicit cwd signals in transcript.jsonl.
+            let Ok(bytes) = std::fs::read(&entry.path) else {
+                continue;
+            };
+            let (text, _) = claude::utf8_lines(bytes);
+            if let Some(cwd) = antigravity::extract_transcript_cwd(&text)
+                && project_matcher.matches(&cwd)
+            {
+                ag_seeds.insert(
+                    conv_id.clone(),
+                    AgSeed {
+                        id: conv_id.clone(),
+                        role: "main".into(),
+                        parent_id: None,
+                        spawn: None,
+                        match_basis: "cwd".into(),
+                        raw_cwd: Some(cwd),
+                        title: None,
+                        client: entry.client.clone(),
+                        fallback_thread: None,
+                        acp_path: None,
+                        depth: 0,
+                    },
+                );
+            }
+        }
+    }
+
     let mut ag_cov = json!({"present": false});
-    if ag_dir_present || !ag_seeds.is_empty() {
+    if ag_present || !ag_seeds.is_empty() {
         let ag_cx = antigravity::Ctx {
             pricing: &pricing,
             tz: &inp.tz,
@@ -999,11 +1213,12 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             context_ratio: th.context_ratio,
             archive: &inp.archive,
         };
-        // Process main seeds first (BFS through `invoke_subagent` children),
-        // holding T3-seeded subagents in `pending_subs` so any child discovered
-        // from its parent transcript is always parsed after its parent and gets
-        // accurate `agent_type` and nested `depth`. Remaining T3-seeded subagents
-        // (whose parent rotated) are then drained in parent-before-child order.
+        // Process main seeds first (BFS through `invoke_subagent` / `run_workflow`
+        // children), holding seeded subagents in `pending_subs` so any child
+        // discovered from its parent transcript is always parsed after its parent
+        // and gets accurate `agent_type` and nested `depth`. Remaining seeded
+        // subagents (whose parent rotated) are then drained in parent-before-child
+        // order.
         let mut queue: VecDeque<AgSeed> = VecDeque::new();
         let mut pending_subs: BTreeMap<String, AgSeed> = BTreeMap::new();
         let mut emitted: HashSet<String> = HashSet::new();
@@ -1020,7 +1235,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
 
         loop {
             if queue.is_empty() {
-                // Pick the next remaining T3-seeded subagent whose parent is not
+                // Pick the next remaining seeded subagent whose parent is not
                 // also still waiting in `pending_subs` (or the first in order on a cycle).
                 let next_id = pending_subs
                     .iter()
@@ -1042,24 +1257,52 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             if !emitted.insert(seed.id.clone()) {
                 continue;
             }
-            let meta = antigravity::Meta {
+            let mut meta = antigravity::Meta {
                 raw_cwd: seed.raw_cwd.clone(),
                 role: seed.role.clone(),
                 parent_id: seed.parent_id.clone(),
                 spawn: seed.spawn.clone(),
                 match_basis: seed.match_basis.clone(),
                 title: seed.title.clone(),
+                client: seed.client.clone(),
             };
 
             let mut parsed: Option<antigravity::Parsed> = None;
-            if let Some(path) = ag_index.transcripts.get(&seed.id) {
-                match std::fs::read(path) {
+            if let Some(entry) = ag_index.transcripts.get(&seed.id) {
+                if meta.client.is_none() {
+                    meta.client = entry.client.clone();
+                }
+                if meta.title.is_none() {
+                    meta.title = entry.summary.as_ref().and_then(|s| s.title.clone());
+                }
+                match std::fs::read(&entry.path) {
                     Ok(bytes) => {
                         let (text, bad_utf8) = claude::utf8_lines(bytes);
                         ag_stats.invalid_utf8_lines += bad_utf8;
                         parsed = Some(antigravity::parse_transcript(
                             &seed.id,
-                            path,
+                            &entry.path,
+                            &text,
+                            meta.clone(),
+                            &ag_cx,
+                            &mut ag_stats,
+                        ));
+                    }
+                    Err(_) => {
+                        ag_stats.unreadable_files += 1;
+                    }
+                }
+            }
+            if parsed.is_none()
+                && let Some(acp_path) = &seed.acp_path
+            {
+                match std::fs::read(acp_path) {
+                    Ok(bytes) => {
+                        let (text, bad_utf8) = claude::utf8_lines(bytes);
+                        ag_stats.invalid_utf8_lines += bad_utf8;
+                        parsed = Some(antigravity::parse_acp_transcript(
+                            &seed.id,
+                            acp_path,
                             &text,
                             meta.clone(),
                             &ag_cx,
@@ -1074,11 +1317,12 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             if parsed.is_none()
                 && let Some((t3_tid, exclusive)) = &seed.fallback_thread
                 && let Some(conn) = &t3_conn
+                && let Some(t3_db_path) = &inp.t3_db
             {
                 let items = t3::load_turn_items(conn, t3_tid, &seed.id, *exclusive)?;
                 if !items.is_empty() {
                     parsed = Some(antigravity::parse_turn_items(
-                        &seed.id, t3_tid, &inp.t3_db, &items, meta, &ag_cx,
+                        &seed.id, t3_tid, t3_db_path, &items, meta, &ag_cx,
                     ));
                 }
             }
@@ -1088,6 +1332,11 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                     continue;
                 }
                 let child_depth = seed.depth + 1;
+                let child_client = ag_index
+                    .transcripts
+                    .get(&child.conversation_id)
+                    .and_then(|e| e.client.clone())
+                    .or_else(|| seed.client.clone());
                 if let Some(mut existing) = pending_subs.remove(&child.conversation_id) {
                     existing.parent_id = Some(seed.id.clone());
                     existing.depth = child_depth;
@@ -1100,6 +1349,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                     });
                     if existing.raw_cwd.is_none() {
                         existing.raw_cwd = child.raw_cwd.or_else(|| seed.raw_cwd.clone());
+                    }
+                    if existing.client.is_none() {
+                        existing.client = child_client;
                     }
                     queue.push_back(existing);
                 } else {
@@ -1115,7 +1367,9 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
                         match_basis: "parent".into(),
                         raw_cwd: child.raw_cwd.or_else(|| seed.raw_cwd.clone()),
                         title: None,
+                        client: child_client,
                         fallback_thread: None,
+                        acp_path: None,
                         depth: child_depth,
                     });
                 }
@@ -1135,6 +1389,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
         ag_cov = json!({
             "present": true,
             "transcript_files_indexed": ag_index.transcripts.len(),
+            "acp_files_indexed": ag_index.acp_files.len(),
             "unreadable_dirs": ag_index.unreadable_dirs,
             "main_sessions": main,
             "subagent_sessions": sub,

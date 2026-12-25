@@ -40,8 +40,9 @@ Stdout gets a short text summary. With `--format jsonl`, it gets the findings in
 | `--codex-db` | `~/.codex/state_5.sqlite` |
 | `--codex-archive` | `~/.codex/archived_sessions` |
 | `--codex-sessions` | `~/.codex/sessions`. Searched, with the archive, for the earlier rollout segments of resumed threads. |
-| `--t3-db` | `~/.t3/userdata/statev2.sqlite` |
-| `--antigravity-dir` | `~/.t3/userdata/providers/antigravity`. Searched for `<hash>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`. |
+| `--t3-db` | Enabled `t3` cockpit `profiler.sqlite_db` from `cockpit-paths.toml` (disabled when `t3` is `enabled = false`), else optional `~/.t3/userdata/statev2.sqlite` (honoring `T3CODE_HOME`). |
+| `--antigravity-dir` | Overrides `cockpit-paths.toml` / default multi-root Antigravity discovery with one directory. Searched for `<hash>/antigravity-acp/brain/<uuid>`, `<hash>/brain/<uuid>`, `brain/<uuid>`, `<uuid>/.system_generated/logs/transcript.jsonl`, and top-level ACP `*.jsonl`. |
+| `--cockpit-paths` | `~/.config/agents/cockpit-paths.toml` (or `COCKPIT_PATHS_CONFIG`), merged with optional host overlay `~/.local/state/agents/cockpit-paths.local.toml` (`COCKPIT_PATHS_LOCAL`). When absent, falls back to `~/.gemini/antigravity-cli/brain`, `$BOARD_HOME/state/transcripts`, Orca `~/Library/Application Support/orca/agy-sessions/*/brain`, and optional T3 paths. |
 | `--billing-log` | `~/.local/state/claude-api/decisions.jsonl` |
 | `--pricing` | The built-in `pricing.toml`. |
 | `--archive-root DIR` | `[agentprof] archive_roots`, else the directory of `[lab.archive] start`. Repeat the flag for several roots. See [Archive lookups](schemas.md#archive-lookups). |
@@ -102,7 +103,7 @@ timezone = "Asia/Tokyo"
 out = "profile"            # relative paths resolve against this file's directory
 t3_project = "0b4c..."
 archive_roots = ["docs/research"]   # see Archive lookups
-# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, antigravity_dir, billing_log, pricing
+# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, antigravity_dir, cockpit_paths, billing_log, pricing
 ```
 
 Flags override the file. Unknown keys in `[agentprof]` are an error. Of the other tools' tables, agentprof reads one key: `[lab.archive] start`, the default for the archive root.
@@ -113,7 +114,7 @@ A session is in scope when one of these holds. `match_basis` records the first t
 
 | `match_basis` | Rule |
 |---|---|
-| `cwd` | The recorded working directory is the project root or below it. For Claude, a transcript must contain `"cwd":"<root>` followed by `"` or `/`. For Codex, `threads.cwd` must be within the root. |
+| `cwd` | The recorded working directory is the project root or below it (or a git worktree of the project under an active `worktree_roots` entry). For Claude, a transcript must contain `"cwd":"<root>` followed by `"` or `/`. For Codex, `threads.cwd` must be within the root. For Antigravity and headless ACP transcripts, the working directory comes from `session/new` `params.cwd`, sibling `conversation_summaries.db` `workspace_uris`, or explicit transcript cwd metadata. |
 | `t3-link` | A thread of the T3 project links to the session. |
 | `parent` | Its parent session is in scope. This covers Claude subagent files, Codex spawned threads and Antigravity `invoke_subagent` and `run_workflow` child conversations. |
 | `t3-project` | T3 threads, which are selected by project id. |

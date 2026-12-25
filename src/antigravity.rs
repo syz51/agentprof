@@ -1,10 +1,15 @@
-//! Antigravity / Gemini 4 Neon transcripts:
-//! `<antigravity-dir>/<hash>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`,
-//! child transcripts referenced by `invoke_subagent` `conversationId`s and
-//! `run_workflow` task logs / outputs, and rotated-log reconstruction from T3
-//! `orchestration_v2_projection_turn_items`.
+//! Antigravity / Gemini 4 Neon & headless ACP transcripts:
+//! - Native brain transcripts (`<brain>/<uuid>/.system_generated/logs/transcript.jsonl`)
+//!   discovered via `cockpit-paths.toml` (`[core]` + enabled `[[cockpits]]`), fallback
+//!   defaults (`~/.gemini/antigravity-cli/brain`, Orca `agy-sessions`, T3), or
+//!   `--antigravity-dir`.
+//! - Sibling `conversation_summaries.db` workspace/title/parent metadata.
+//! - Headless ACP JSON-RPC transcripts (`$BOARD_HOME/state/transcripts/**/*.jsonl`, etc.).
+//! - Child transcripts referenced by `invoke_subagent` `conversationId`s and
+//!   `run_workflow` task logs / outputs.
+//! - Rotated-log reconstruction from T3 `orchestration_v2_projection_turn_items`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use jiff::tz::TimeZone;
@@ -12,63 +17,157 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::claude::classify_web_error;
+use crate::cockpit::{self, TranscriptGlob};
 use crate::detect::Trace;
 use crate::pricing::Pricing;
 use crate::session::{Acc, Reads, Session, Spawn, Tokens, Transcript};
-use crate::t3::TurnItem;
+use crate::t3::{self, TurnItem};
 use crate::util::{
-    day, display_path, host_of, is_uuid_bytes, parse_ts, resolve_path, shell_read, tilde,
+    day, display_path, host_of, is_uuid_bytes, normalise_root, parse_ts, resolve_path, shell_read,
+    tilde,
 };
 
 const TRANSCRIPT_REL: &str = ".system_generated/logs/transcript.jsonl";
 
-/// Index of Antigravity conversation UUIDs to their on-disk `transcript.jsonl`.
+/// Metadata for a conversation loaded from a sibling `conversation_summaries.db`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConversationSummary {
+    pub title: Option<String>,
+    pub workspace_paths: Vec<String>,
+    pub parent_id: Option<String>,
+    pub nesting_depth: Option<u64>,
+}
+
+/// One indexed Antigravity brain `transcript.jsonl`.
+#[derive(Debug, Clone)]
+pub struct BrainEntry {
+    pub path: PathBuf,
+    pub client: Option<String>,
+    pub summary: Option<ConversationSummary>,
+}
+
+/// One indexed headless ACP JSON-RPC transcript file (e.g. `agent-board` `run-*.jsonl`).
+#[derive(Debug, Clone)]
+pub struct AcpFile {
+    pub path: PathBuf,
+    pub client: String,
+}
+
+/// Index of Antigravity conversation UUIDs and headless ACP transcript files.
 #[derive(Default, Debug)]
 pub struct Index {
-    pub transcripts: BTreeMap<String, PathBuf>,
+    pub transcripts: BTreeMap<String, BrainEntry>,
+    pub acp_files: Vec<AcpFile>,
     pub unreadable_dirs: u64,
 }
 
 impl Index {
-    /// Scans `root` for Antigravity `transcript.jsonl` files. Supports:
+    pub fn is_empty(&self) -> bool {
+        self.transcripts.is_empty() && self.acp_files.is_empty()
+    }
+
+    /// Scans an explicit `--antigravity-dir` root. Supports:
     /// - `<root>/<hash>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`
     /// - `<root>/antigravity-acp/brain/<uuid>/.system_generated/logs/transcript.jsonl`
-    /// - `<root>/<uuid>/.system_generated/logs/transcript.jsonl`
+    /// - `<root>/<hash>/brain/<uuid>/.system_generated/logs/transcript.jsonl` (Orca `agy-sessions`)
+    /// - `<root>/brain/<uuid>/.system_generated/logs/transcript.jsonl` (`~/.gemini/antigravity-cli`)
+    /// - `<root>/<uuid>/.system_generated/logs/transcript.jsonl` (direct `brain/` dir)
+    /// - `<root>/*.jsonl` (direct headless ACP transcript dir)
     pub fn build(root: &Path) -> Self {
         let mut idx = Index::default();
         if !root.is_dir() {
             return idx;
         }
-        let direct_brain = root.join("antigravity-acp/brain");
-        if direct_brain.is_dir() {
-            idx.scan_brain(&direct_brain);
+        let mut summary_cache: HashMap<PathBuf, Option<HashMap<String, ConversationSummary>>> =
+            HashMap::new();
+        for sub in ["antigravity-acp/brain", "brain"] {
+            let direct_brain = root.join(sub);
+            if direct_brain.is_dir() {
+                idx.scan_brain(&direct_brain, None, &mut summary_cache);
+            }
         }
         let Ok(rd) = std::fs::read_dir(root) else {
             idx.unreadable_dirs += 1;
             return idx;
         };
-        let mut entries: Vec<PathBuf> = rd
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.is_dir())
-            .collect();
+        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
         entries.sort();
-        for dir in entries {
-            let brain = dir.join("antigravity-acp/brain");
-            if brain.is_dir() {
-                idx.scan_brain(&brain);
+        for entry in entries {
+            if entry.is_file() && entry.extension().is_some_and(|e| e == "jsonl") {
+                idx.acp_files.push(AcpFile {
+                    path: entry,
+                    client: "agent-board".into(),
+                });
                 continue;
             }
-            let direct = dir.join(TRANSCRIPT_REL);
+            if !entry.is_dir() {
+                continue;
+            }
+            let acp_brain = entry.join("antigravity-acp/brain");
+            if acp_brain.is_dir() {
+                idx.scan_brain(&acp_brain, None, &mut summary_cache);
+                continue;
+            }
+            let hash_brain = entry.join("brain");
+            if hash_brain.is_dir() {
+                idx.scan_brain(&hash_brain, None, &mut summary_cache);
+                continue;
+            }
+            let direct = entry.join(TRANSCRIPT_REL);
             if direct.is_file()
-                && let Some(uuid) = dir.file_name().and_then(|n| n.to_str())
+                && let Some(uuid) = entry.file_name().and_then(|n| n.to_str())
             {
-                idx.transcripts.entry(uuid.to_string()).or_insert(direct);
+                let summary = idx.lookup_summary(root, uuid, &mut summary_cache);
+                idx.transcripts
+                    .entry(uuid.to_string())
+                    .or_insert(BrainEntry {
+                        path: direct,
+                        client: None,
+                        summary,
+                    });
             }
         }
         idx
     }
 
-    fn scan_brain(&mut self, brain: &Path) {
+    /// Discovers transcripts by expanding active `cockpit-paths.toml` (or
+    /// fallback) globs while skipping `excludes`.
+    pub fn from_globs(globs: &[TranscriptGlob], excludes: &[PathBuf]) -> Self {
+        let mut idx = Index::default();
+        let mut summary_cache: HashMap<PathBuf, Option<HashMap<String, ConversationSummary>>> =
+            HashMap::new();
+        let mut seen_acp: HashSet<PathBuf> = HashSet::new();
+        for g in globs {
+            let (files, unreadable) = cockpit::expand_glob(&g.expanded_pattern, excludes);
+            idx.unreadable_dirs += unreadable;
+            for file in files {
+                if let Some((brain_dir, conv_id)) = brain_layout_of(&file) {
+                    let summary = idx.lookup_summary(&brain_dir, &conv_id, &mut summary_cache);
+                    idx.transcripts.entry(conv_id).or_insert(BrainEntry {
+                        path: file,
+                        client: Some(g.entrypoint.clone()),
+                        summary,
+                    });
+                } else {
+                    let canon = std::fs::canonicalize(&file).unwrap_or_else(|_| file.clone());
+                    if seen_acp.insert(canon) {
+                        idx.acp_files.push(AcpFile {
+                            path: file,
+                            client: g.entrypoint.clone(),
+                        });
+                    }
+                }
+            }
+        }
+        idx
+    }
+
+    fn scan_brain(
+        &mut self,
+        brain: &Path,
+        client: Option<&str>,
+        summary_cache: &mut HashMap<PathBuf, Option<HashMap<String, ConversationSummary>>>,
+    ) {
         let Ok(rd) = std::fs::read_dir(brain) else {
             self.unreadable_dirs += 1;
             return;
@@ -83,10 +182,268 @@ impl Index {
             if tr.is_file()
                 && let Some(uuid) = dir.file_name().and_then(|n| n.to_str())
             {
-                self.transcripts.entry(uuid.to_string()).or_insert(tr);
+                let summary = self.lookup_summary(brain, uuid, summary_cache);
+                self.transcripts
+                    .entry(uuid.to_string())
+                    .or_insert(BrainEntry {
+                        path: tr,
+                        client: client.map(str::to_string),
+                        summary,
+                    });
             }
         }
     }
+
+    fn lookup_summary(
+        &mut self,
+        brain_dir: &Path,
+        conv_id: &str,
+        cache: &mut HashMap<PathBuf, Option<HashMap<String, ConversationSummary>>>,
+    ) -> Option<ConversationSummary> {
+        let entry = cache
+            .entry(brain_dir.to_path_buf())
+            .or_insert_with(|| load_conversation_summaries(brain_dir));
+        entry.as_ref().and_then(|m| m.get(conv_id).cloned())
+    }
+}
+
+/// If `path` is `<brain>/<conv-id>/.system_generated/logs/transcript.jsonl`,
+/// returns `(brain_dir, conv_id)`.
+fn brain_layout_of(path: &Path) -> Option<(PathBuf, String)> {
+    if path.file_name().and_then(|n| n.to_str()) != Some("transcript.jsonl") {
+        return None;
+    }
+    let logs = path.parent()?;
+    if logs.file_name().and_then(|n| n.to_str()) != Some("logs") {
+        return None;
+    }
+    let sysgen = logs.parent()?;
+    if sysgen.file_name().and_then(|n| n.to_str()) != Some(".system_generated") {
+        return None;
+    }
+    let conv_dir = sysgen.parent()?;
+    let conv_id = conv_dir.file_name()?.to_str()?.to_string();
+    let brain_dir = conv_dir.parent()?.to_path_buf();
+    Some((brain_dir, conv_id))
+}
+
+/// Normalizes a `file://...` URI or absolute path into a plain absolute path.
+fn normalize_uri_or_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix("file://") {
+        let decoded = t3::percent_decode(rest);
+        if decoded.starts_with('/') {
+            decoded
+        } else {
+            return None;
+        }
+    } else if trimmed.starts_with('/') {
+        trimmed.to_string()
+    } else {
+        return None;
+    };
+    Some(normalise_root(&path))
+}
+
+fn parse_workspace_uris(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(trimmed) {
+        return list
+            .iter()
+            .filter_map(|s| normalize_uri_or_path(s))
+            .collect();
+    }
+    normalize_uri_or_path(trimmed).into_iter().collect()
+}
+
+/// Loads `conversation_summaries` metadata from `<brain>/../conversation_summaries.db`
+/// when present. Returns `None` if no readable database exists.
+pub fn load_conversation_summaries(
+    brain_dir: &Path,
+) -> Option<HashMap<String, ConversationSummary>> {
+    let db_path = brain_dir.parent()?.join("conversation_summaries.db");
+    if !db_path.is_file() {
+        return None;
+    }
+    let (conn, _) = crate::codex::open_ro(&db_path).ok()?;
+    let mut cols: HashSet<String> = HashSet::new();
+    {
+        let mut st = conn
+            .prepare("PRAGMA table_info(conversation_summaries)")
+            .ok()?;
+        let rows = st.query_map([], |r| r.get::<_, String>(1)).ok()?;
+        for col in rows.flatten() {
+            cols.insert(col);
+        }
+    }
+    if !cols.contains("conversation_id") || !cols.contains("workspace_uris") {
+        return None;
+    }
+    let title_expr = if cols.contains("title") {
+        "title"
+    } else {
+        "''"
+    };
+    let parent_expr = if cols.contains("parent_conversation_id") {
+        "parent_conversation_id"
+    } else {
+        "''"
+    };
+    let spawner_expr = if cols.contains("spawner_conversation_id") {
+        "spawner_conversation_id"
+    } else {
+        "''"
+    };
+    let depth_expr = if cols.contains("nesting_depth") {
+        "nesting_depth"
+    } else {
+        "0"
+    };
+    let sql = format!(
+        "SELECT conversation_id, {title_expr}, workspace_uris, {parent_expr}, {spawner_expr}, {depth_expr} FROM conversation_summaries"
+    );
+    let mut st = conn.prepare(&sql).ok()?;
+    let mut map = HashMap::new();
+    let rows = st
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
+        })
+        .ok()?;
+    for row in rows.flatten() {
+        let (conv_id, title, uris, parent, spawner, depth) = row;
+        if conv_id.is_empty() {
+            continue;
+        }
+        let parent_id = parent
+            .filter(|s| !s.trim().is_empty() && s.trim() != conv_id)
+            .or_else(|| spawner.filter(|s| !s.trim().is_empty() && s.trim() != conv_id));
+        let nesting_depth = depth.and_then(|d| (d > 0).then_some(d as u64));
+        map.insert(
+            conv_id,
+            ConversationSummary {
+                title: title.filter(|s| !s.trim().is_empty()),
+                workspace_paths: uris
+                    .as_deref()
+                    .map(parse_workspace_uris)
+                    .unwrap_or_default(),
+                parent_id,
+                nesting_depth,
+            },
+        );
+    }
+    Some(map)
+}
+
+/// Extracts an explicit session working directory from an Antigravity
+/// `transcript.jsonl` when `conversation_summaries.db` is absent or lacks the
+/// conversation. Checks only strong cwd signals (record cwd fields, prompt
+/// `Command Working Directory:` / `Active Workspaces:` / `<RULE[...]>`, or
+/// explicit `Cwd` tool args) so file reads of another project never trigger
+/// cross-project misattribution.
+pub fn extract_transcript_cwd(text: &str) -> Option<String> {
+    #[derive(Deserialize, Default)]
+    struct CwdProbe {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        cwd: Option<String>,
+        working_directory: Option<String>,
+        workspace: Option<String>,
+        workspace_uri: Option<String>,
+        content: Option<String>,
+        #[serde(default)]
+        tool_calls: Vec<ToolCall>,
+    }
+
+    let mut fallback_tool_cwd: Option<String> = None;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(r) = serde_json::from_str::<CwdProbe>(line) else {
+            continue;
+        };
+        for cand in [
+            r.cwd.as_deref(),
+            r.working_directory.as_deref(),
+            r.workspace.as_deref(),
+            r.workspace_uri.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(p) = normalize_uri_or_path(cand) {
+                return Some(p);
+            }
+        }
+        if matches!(r.kind.as_deref(), Some("USER_INPUT" | "SYSTEM_MESSAGE"))
+            && let Some(content) = r.content.as_deref()
+            && let Some(p) = extract_cwd_from_prompt(content)
+        {
+            return Some(p);
+        }
+        if fallback_tool_cwd.is_none() && r.kind.as_deref() == Some("PLANNER_RESPONSE") {
+            for tc in &r.tool_calls {
+                if let Some(p) = arg_str(tc.args.as_ref(), &["Cwd", "cwd"])
+                    .and_then(|s| normalize_uri_or_path(&s))
+                {
+                    fallback_tool_cwd = Some(p);
+                    break;
+                }
+            }
+        }
+    }
+    fallback_tool_cwd
+}
+
+fn extract_cwd_from_prompt(content: &str) -> Option<String> {
+    let mut lines = content.lines().peekable();
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Command Working Directory:") {
+            let val = rest.trim();
+            if let Some(p) = normalize_uri_or_path(val) {
+                return Some(p);
+            }
+            if let Some(next) = lines.peek()
+                && let Some(p) = normalize_uri_or_path(next.trim())
+            {
+                return Some(p);
+            }
+        } else if trimmed == "Active Workspaces:"
+            && let Some(next) = lines.peek()
+            && let Some(rest) = next.trim().strip_prefix('-')
+            && let Some(p) = normalize_uri_or_path(rest.trim())
+        {
+            return Some(p);
+        }
+        if let Some(start) = trimmed.find("<RULE[/") {
+            let tail = &trimmed[start + "<RULE[".len()..];
+            if let Some(end) = tail.find("]>") {
+                let inner = &tail[..end];
+                for suffix in ["/AGENTS.md", "/CLAUDE.md", "/GEMINI.md"] {
+                    if let Some(dir) = inner.strip_suffix(suffix)
+                        && let Some(p) = normalize_uri_or_path(dir)
+                    {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Default, Debug, Clone)]
@@ -107,7 +464,8 @@ pub struct Ctx<'a> {
     pub archive: &'a crate::archive::Config,
 }
 
-/// Session-level metadata known from T3 or from a parent's `invoke_subagent`.
+/// Session-level metadata known from T3, `conversation_summaries.db`, an ACP
+/// transcript, or a parent's `invoke_subagent`.
 #[derive(Debug, Clone)]
 pub struct Meta {
     pub raw_cwd: Option<String>,
@@ -116,6 +474,7 @@ pub struct Meta {
     pub spawn: Option<Spawn>,
     pub match_basis: String,
     pub title: Option<String>,
+    pub client: Option<String>,
 }
 
 /// Child conversation spawned by an `invoke_subagent` or `run_workflow` tool call.
@@ -721,7 +1080,7 @@ pub fn parse_transcript(
     s.parent_id = meta.parent_id;
     s.spawn = meta.spawn;
     s.match_basis = meta.match_basis;
-    s.client = Some("antigravity-acp".into());
+    s.client = Some(meta.client.unwrap_or_else(|| "antigravity-acp".into()));
     s.cwd = meta.raw_cwd.as_deref().map(tilde);
     if cx.include_titles {
         s.title = meta.title;
@@ -1223,6 +1582,672 @@ fn value_text_len(v: Option<&Value>) -> (u64, Option<&str>) {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AcpMeta {
+    pub is_acp: bool,
+    pub run_id: Option<String>,
+    pub session_id: Option<String>,
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct AcpLine {
+    at: Option<String>,
+    dir: Option<String>,
+    run_id: Option<String>,
+    session_id: Option<String>,
+    payload: Option<AcpPayload>,
+}
+
+#[derive(Deserialize, Default)]
+struct AcpPayload {
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: Option<String>,
+    params: Option<Value>,
+    result: Option<Value>,
+    error: Option<Value>,
+}
+
+fn json_id_key(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// Inspects an ACP JSON-RPC transcript (`agent-board` `state/transcripts/run-*.jsonl`)
+/// to extract `session_id`, `run_id`, `cwd`, and `title`.
+pub fn peek_acp_meta(text: &str) -> AcpMeta {
+    let mut meta = AcpMeta::default();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<AcpLine>(line) else {
+            continue;
+        };
+        if meta.run_id.is_none() {
+            meta.run_id = rec.run_id.filter(|s| !s.trim().is_empty());
+        }
+        if meta.session_id.is_none() {
+            meta.session_id = rec.session_id.filter(|s| !s.trim().is_empty());
+        }
+        let Some(p) = rec.payload else { continue };
+        if p.jsonrpc.as_deref() == Some("2.0")
+            || matches!(
+                p.method.as_deref(),
+                Some("initialize" | "session/new" | "session/prompt" | "session/update")
+            )
+        {
+            meta.is_acp = true;
+        }
+        match p.method.as_deref() {
+            Some("session/new") => {
+                if meta.cwd.is_none()
+                    && let Some(cwd) = p
+                        .params
+                        .as_ref()
+                        .and_then(|v| v.get("cwd"))
+                        .and_then(|v| v.as_str())
+                        .and_then(normalize_uri_or_path)
+                {
+                    meta.cwd = Some(cwd);
+                }
+            }
+            Some("session/update") => {
+                if meta.title.is_none()
+                    && let Some(u) = p.params.as_ref().and_then(|v| v.get("update"))
+                    && u.get("sessionUpdate").and_then(|v| v.as_str())
+                        == Some("session_info_update")
+                    && let Some(t) = u.get("title").and_then(|v| v.as_str())
+                    && !t.trim().is_empty()
+                {
+                    meta.title = Some(t.to_string());
+                }
+            }
+            _ => {}
+        }
+        if meta.session_id.is_none()
+            && let Some(sid) = p
+                .result
+                .as_ref()
+                .and_then(|r| r.get("sessionId"))
+                .and_then(|v| v.as_str())
+            && !sid.trim().is_empty()
+        {
+            meta.session_id = Some(sid.to_string());
+        }
+    }
+    meta
+}
+
+fn acp_update_output_text(u: &Value) -> String {
+    if let Some(items) = u.get("content").and_then(|v| v.as_array()) {
+        let mut parts = Vec::new();
+        for item in items {
+            if let Some(t) = item
+                .get("content")
+                .and_then(|c| c.get("text"))
+                .and_then(|v| v.as_str())
+                .or_else(|| item.get("text").and_then(|v| v.as_str()))
+            {
+                parts.push(t);
+            }
+        }
+        if !parts.is_empty() {
+            return parts.join("\n");
+        }
+    }
+    match u.get("rawOutput") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Parses a headless ACP JSON-RPC transcript (`$BOARD_HOME/state/transcripts/run-*.jsonl`
+/// or a cockpit's ACP session log) when no native Antigravity `transcript.jsonl` is
+/// available for the session.
+pub fn parse_acp_transcript(
+    id: &str,
+    path: &Path,
+    text: &str,
+    meta: Meta,
+    cx: &Ctx,
+    stats: &mut Stats,
+) -> Parsed {
+    let mut s = Session::new("antigravity", id);
+    s.role = meta.role;
+    s.parent_id = meta.parent_id;
+    s.spawn = meta.spawn;
+    s.match_basis = meta.match_basis;
+    s.client = Some(meta.client.unwrap_or_else(|| "agent-board".into()));
+    s.cwd = meta.raw_cwd.as_deref().map(tilde);
+    if cx.include_titles {
+        s.title = meta.title;
+    }
+
+    let mut reads = Reads::default();
+    let mut arch = crate::archive::Counter::new(cx.archive);
+    if let Some(cwd) = meta.raw_cwd.as_deref() {
+        arch.see_cwd(cwd);
+    }
+    let mut tr = Trace {
+        evidence: display_path(path),
+        ..Trace::default()
+    };
+    let mut transcript = Transcript {
+        path: Some(display_path(path)),
+        status: "present".into(),
+        ..Transcript::default()
+    };
+    stats.files += 1;
+
+    let cwd = meta.raw_cwd.as_deref();
+    let mut total = Acc::default();
+    let mut has_requests = false;
+    let mut model: Option<String> = None;
+    let mut effort: Option<String> = None;
+    let mut start: Option<i64> = None;
+    let mut end: Option<i64> = None;
+    let mut turn_start: Option<i64> = None;
+    let mut last_ts: Option<i64> = None;
+    let mut turns = 0u64;
+    let mut active = 0i64;
+    let mut timed = 0u64;
+    let mut prompt_ids: HashSet<String> = HashSet::new();
+    let mut pending_calls: HashMap<String, PendingCall> = HashMap::new();
+    let mut completed_calls: HashSet<String> = HashSet::new();
+    let mut children: Vec<ChildSpawn> = Vec::new();
+
+    for (i, line) in text.lines().enumerate() {
+        let ln = i as u64 + 1;
+        if line.trim().is_empty() {
+            continue;
+        }
+        transcript.lines += 1;
+        stats.lines += 1;
+        let rec: AcpLine = match serde_json::from_str(line) {
+            Ok(r) => r,
+            Err(_) => {
+                transcript.bad_lines += 1;
+                stats.bad_lines += 1;
+                continue;
+            }
+        };
+        let ts = rec.at.as_deref().and_then(parse_ts);
+        if let Some(t) = ts {
+            start = Some(start.map_or(t, |cur| cur.min(t)));
+            end = Some(end.map_or(t, |cur| cur.max(t)));
+        }
+        let Some(p) = rec.payload else { continue };
+        let dir = rec.dir.as_deref().unwrap_or("");
+
+        match (dir, p.method.as_deref()) {
+            ("client", Some("session/new")) => {
+                if let Some(params) = p.params.as_ref() {
+                    if let Some(m) = params.get("model").and_then(|v| v.as_str()) {
+                        let (base, eff) = split_model_effort(m);
+                        model = Some(base);
+                        if eff.is_some() {
+                            effort = eff;
+                        }
+                    }
+                    if let Some(opts) = params.get("options")
+                        && let Some(e) = opts
+                            .get("thought_level")
+                            .or_else(|| opts.get("effort"))
+                            .and_then(|v| v.as_str())
+                    {
+                        effort = Some(e.to_string());
+                    }
+                }
+            }
+            ("client", Some("session/set_config_option")) => {
+                if let Some(params) = p.params.as_ref() {
+                    let cid = params
+                        .get("configId")
+                        .or_else(|| params.get("id"))
+                        .and_then(|v| v.as_str());
+                    let val = params.get("value").and_then(|v| v.as_str());
+                    match (cid, val) {
+                        (Some("model"), Some(m)) => {
+                            let (base, eff) = split_model_effort(m);
+                            model = Some(base);
+                            if eff.is_some() {
+                                effort = eff;
+                            }
+                        }
+                        (Some("thought_level" | "effort"), Some(e)) => {
+                            effort = Some(e.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ("client", Some("session/prompt")) => {
+                if let (Some(st), Some(lt)) = (turn_start, last_ts) {
+                    active += (lt - st).max(0);
+                    timed += 1;
+                    tr.intervals.push((st, lt.max(st)));
+                }
+                if let Some(t) = ts {
+                    tr.times.push(t);
+                }
+                turn_start = ts;
+                last_ts = None;
+                turns += 1;
+                if let Some(req_id) = p.id.as_ref().and_then(json_id_key) {
+                    prompt_ids.insert(req_id);
+                }
+            }
+            ("agent", Some("session/update")) => {
+                let Some(u) = p.params.as_ref().and_then(|v| v.get("update")) else {
+                    continue;
+                };
+                let kind = u
+                    .get("sessionUpdate")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if let Some(t) = ts {
+                    last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                    tr.times.push(t);
+                }
+                match kind {
+                    "session_info_update" => {
+                        if cx.include_titles
+                            && s.title.is_none()
+                            && let Some(t) = u.get("title").and_then(|v| v.as_str())
+                            && !t.trim().is_empty()
+                        {
+                            s.title = Some(t.to_string());
+                        }
+                    }
+                    "usage_update" => {
+                        if let Some(sz) = u.get("size").and_then(|v| v.as_u64())
+                            && sz > 0
+                        {
+                            s.context_window = Some(s.context_window.map_or(sz, |c| c.max(sz)));
+                            if let Some(used) = u.get("used").and_then(|v| v.as_u64())
+                                && used > 0
+                            {
+                                s.max_prompt_tokens =
+                                    Some(s.max_prompt_tokens.map_or(used, |m| m.max(used)));
+                                if used as f64 >= cx.context_ratio * sz as f64 {
+                                    tr.near_context.push((used, sz, ln));
+                                }
+                            }
+                        }
+                    }
+                    "tool_call" => {
+                        let call_id = u
+                            .get("toolCallId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !call_id.is_empty() && pending_calls.contains_key(&call_id) {
+                            continue;
+                        }
+                        let name = u
+                            .get("name")
+                            .or_else(|| u.get("title"))
+                            .or_else(|| u.get("kind"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown")
+                            .to_string();
+                        let args = u
+                            .get("args")
+                            .or_else(|| u.get("rawInput"))
+                            .and_then(|v| v.as_object());
+                        s.tools.entry(name.clone()).or_default().calls += 1;
+                        let mut query = false;
+                        let mut url = None;
+                        let mut subagent_type = None;
+                        let mut workflow_cwd = None;
+                        let read = match name.as_str() {
+                            "read_file" | "view_file" | "Read" => {
+                                if let Some(fp) =
+                                    arg_str(args, &["Path", "AbsolutePath", "path", "file_path"])
+                                {
+                                    tr.read(&fp, &read_range(args), ln);
+                                    if let Some(abs) = resolve_path(cwd, &fp) {
+                                        arch.read(&abs);
+                                    }
+                                }
+                                true
+                            }
+                            "run_command" => {
+                                if let Some(cmd) = arg_str(args, &["CommandLine", "command"]) {
+                                    tr.command(&cmd, ln);
+                                    query = arch.shell(&cmd, cwd);
+                                    let read = shell_read(&cmd, cwd);
+                                    if let Some((fp, range)) = &read {
+                                        tr.read(fp, range, ln);
+                                        arch.read(fp);
+                                    }
+                                    read.is_some()
+                                } else {
+                                    false
+                                }
+                            }
+                            "grep_search" => {
+                                let sp = arg_str(args, &["SearchPath", "path"]);
+                                arch.grep_tool(sp.as_deref(), cwd);
+                                false
+                            }
+                            "call_mcp_tool" => {
+                                if let Some(tn) = arg_str(args, &["ToolName", "tool_name"]) {
+                                    arch.tool(&tn);
+                                }
+                                false
+                            }
+                            "search_web" => {
+                                url = Some("(web-search)".into());
+                                false
+                            }
+                            "read_url_content" | "fetch_url" => {
+                                url = arg_str(args, &["Url", "url"]);
+                                false
+                            }
+                            "invoke_subagent" => {
+                                subagent_type = arg_str(args, &["TypeName", "Role"]);
+                                false
+                            }
+                            "run_workflow" => {
+                                workflow_cwd =
+                                    arg_str(args, &["Cwd", "cwd"]).filter(|s| !s.is_empty());
+                                false
+                            }
+                            _ => {
+                                arch.tool(&name);
+                                false
+                            }
+                        };
+                        if read {
+                            reads.calls += 1;
+                        }
+                        if is_poll_tool(&name, args) {
+                            *tr.polls.entry(name.clone()).or_default() += 1;
+                        }
+                        if !call_id.is_empty() {
+                            pending_calls.insert(
+                                call_id,
+                                PendingCall {
+                                    name,
+                                    ts,
+                                    url,
+                                    read,
+                                    query,
+                                    subagent_type,
+                                    workflow_cwd,
+                                },
+                            );
+                        }
+                    }
+                    "tool_call_update" => {
+                        let status = u.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        if !matches!(
+                            status,
+                            "completed" | "failed" | "error" | "cancelled" | "canceled"
+                        ) {
+                            continue;
+                        }
+                        let call_id = u
+                            .get("toolCallId")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !call_id.is_empty() && !completed_calls.insert(call_id.clone()) {
+                            continue;
+                        }
+                        let pc = if !call_id.is_empty() {
+                            pending_calls.remove(&call_id)
+                        } else {
+                            None
+                        };
+                        let pc = pc.unwrap_or_else(|| {
+                            let name = u
+                                .get("name")
+                                .or_else(|| u.get("title"))
+                                .or_else(|| u.get("kind"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("unknown")
+                                .to_string();
+                            s.tools.entry(name.clone()).or_default().calls += 1;
+                            PendingCall {
+                                name,
+                                ts: None,
+                                url: None,
+                                read: false,
+                                query: false,
+                                subagent_type: None,
+                                workflow_cwd: None,
+                            }
+                        });
+                        let body = acp_update_output_text(u);
+                        if pc.name == "invoke_subagent"
+                            && let Some(cid) = extract_subagent_conversation_id(&body)
+                        {
+                            push_child(
+                                &mut children,
+                                id,
+                                ChildSpawn {
+                                    conversation_id: cid,
+                                    mechanism: "antigravity-subagent".into(),
+                                    agent_type: pc.subagent_type.clone(),
+                                    raw_cwd: None,
+                                },
+                            );
+                        } else if pc.name == "run_workflow" {
+                            push_workflow_children(&mut children, id, &body, &pc.workflow_cwd);
+                        }
+                        let chars = body.chars().count() as u64;
+                        if pc.read {
+                            reads.result_chars += chars;
+                        }
+                        let exit_code = (pc.name == "run_command")
+                            .then(|| command_exit_code(&body))
+                            .flatten();
+                        let no_hit = pc.query && exit_code == Some(1);
+                        if no_hit {
+                            arch.no_hit();
+                        }
+                        let is_err = !no_hit
+                            && (matches!(status, "failed" | "error")
+                                || exit_code.is_some_and(|c| c != 0));
+                        let stat = s.tools.entry(pc.name.clone()).or_default();
+                        stat.results += 1;
+                        if is_err {
+                            stat.errors += 1;
+                        }
+                        if let Some(lat) = pc.ts.zip(ts).map(|(a, b)| (b - a).max(0) as u64) {
+                            stat.latency_ms_total += lat;
+                            stat.latency_ms_max = stat.latency_ms_max.max(lat);
+                        }
+                        stat.result_chars_total += chars;
+                        stat.result_chars_max = stat.result_chars_max.max(chars);
+                        tr.outcomes.push((is_err, ln));
+                        if chars >= cx.large_output_chars {
+                            tr.large_outputs.push((pc.name.clone(), chars, ln));
+                        }
+                        if let Some(u_url) = &pc.url {
+                            if u_url == "(web-search)" {
+                                let st = if is_err {
+                                    classify_web_error(&body)
+                                } else {
+                                    "ok".into()
+                                };
+                                *s.web
+                                    .entry("(web-search)".into())
+                                    .or_default()
+                                    .entry(st)
+                                    .or_default() += 1;
+                            } else if let Some(host) = host_of(u_url) {
+                                let st = if is_err {
+                                    classify_web_error(&body)
+                                } else {
+                                    "ok-no-status".into()
+                                };
+                                *s.web.entry(host).or_default().entry(st).or_default() += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ("agent", None) => {
+                if let Some(res) = p.result.as_ref() {
+                    if let Some(opts) = res.get("configOptions").and_then(|v| v.as_array()) {
+                        for opt in opts {
+                            let oid = opt.get("id").and_then(|v| v.as_str());
+                            let cur = opt.get("currentValue").and_then(|v| v.as_str());
+                            match (oid, cur) {
+                                (Some("model"), Some(m)) if model.is_none() => {
+                                    let (base, eff) = split_model_effort(m);
+                                    model = Some(base);
+                                    if effort.is_none() && eff.is_some() {
+                                        effort = eff;
+                                    }
+                                }
+                                (Some("thought_level" | "effort"), Some(e)) if effort.is_none() => {
+                                    effort = Some(e.to_string());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let req_key = p.id.as_ref().and_then(json_id_key);
+                    let is_prompt_res = req_key.as_deref().is_some_and(|k| prompt_ids.remove(k))
+                        || res.get("stopReason").is_some()
+                        || res.get("usage").is_some();
+                    if is_prompt_res {
+                        if let Some(t) = ts {
+                            last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                            tr.times.push(t);
+                        }
+                        if let Some(sr) = res.get("stopReason").and_then(|v| v.as_str())
+                            && matches!(sr, "cancelled" | "canceled" | "interrupted")
+                        {
+                            s.aborts += 1;
+                        }
+                        if let Some(u) = res.get("usage") {
+                            let inp = u.get("inputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let cr = u
+                                .get("cachedReadTokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let cw = u
+                                .get("cachedWriteTokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
+                            let out = u.get("outputTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            let thought =
+                                u.get("thoughtTokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            if inp > 0 || cr > 0 || cw > 0 || out > 0 {
+                                let tokens = Tokens {
+                                    input: inp,
+                                    cache_write_unknown: cw,
+                                    cache_read: cr,
+                                    output: out,
+                                    reasoning: thought.min(out),
+                                    ..Tokens::default()
+                                };
+                                let m = model.as_deref().unwrap_or("unknown");
+                                record_request(
+                                    &mut s,
+                                    &mut tr,
+                                    &mut total,
+                                    m,
+                                    effort.as_deref(),
+                                    &tokens,
+                                    ts,
+                                    ln,
+                                    cx,
+                                );
+                                has_requests = true;
+                            }
+                        }
+                        if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
+                            active += (lt - st).max(0);
+                            timed += 1;
+                            tr.intervals.push((st, lt.max(st)));
+                        }
+                    }
+                } else if let Some(err) = p.error.as_ref() {
+                    let msg = err
+                        .get("message")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| err.to_string());
+                    let (key, rl_kind) =
+                        classify_error_message(&msg).unwrap_or_else(|| ("rpc_error".into(), None));
+                    *s.api_errors.entry(key).or_default() += 1;
+                    tr.api_error_lines.push(ln);
+                    if let Some(rl) = rl_kind {
+                        s.rate_limits.limit_errors += 1;
+                        tr.rate_limit_lines.push(ln);
+                        *s.rate_limits.limit_types.entry(rl).or_default() += 1;
+                    }
+                    if let Some(req_key) = p.id.as_ref().and_then(json_id_key)
+                        && prompt_ids.remove(&req_key)
+                    {
+                        if let Some(t) = ts {
+                            last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
+                        }
+                        if let (Some(st), Some(lt)) = (turn_start.take(), last_ts.take()) {
+                            active += (lt - st).max(0);
+                            timed += 1;
+                            tr.intervals.push((st, lt.max(st)));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let (Some(st), Some(lt)) = (turn_start, last_ts) {
+        active += (lt - st).max(0);
+        timed += 1;
+        tr.intervals.push((st, lt.max(st)));
+    } else if turn_start.is_some() {
+        s.open_turns += 1;
+    }
+
+    s.set_span(start, end);
+    s.turns = (turns > 0).then_some(turns);
+    s.active_ms = (timed > 0).then_some(active);
+    s.active_basis =
+        "antigravity-acp: sum over turns of (session/prompt result or last update - session/prompt)"
+            .into();
+    s.error_basis =
+        "antigravity-acp: tool_call_update status failed/error or non-zero run_command exit code"
+            .into();
+    s.token_basis =
+        "antigravity-acp: per-turn session/prompt result.usage (inputTokens + cachedWriteTokens + cachedReadTokens + outputTokens)"
+            .into();
+    s.reads = Some(reads);
+    s.archive = Some(arch.finish());
+    if has_requests {
+        s.total = Some(total);
+    }
+    s.finish_cost(
+        "API-equivalent estimate: per-turn ACP tokens x pricing.toml (unlisted models stay unknown)",
+        0.0,
+    );
+    s.billing.basis = "antigravity transcripts carry no billing mode".into();
+    s.transcript = Some(transcript);
+
+    Parsed {
+        session: s,
+        trace: tr,
+        children,
+    }
+}
+
 /// Reconstructs an Antigravity session from T3's
 /// `orchestration_v2_projection_turn_items` when `transcript.jsonl` has been
 /// rotated off disk. Token counts remain `None` (unknown).
@@ -1239,7 +2264,7 @@ pub fn parse_turn_items(
     s.parent_id = meta.parent_id;
     s.spawn = meta.spawn;
     s.match_basis = meta.match_basis;
-    s.client = Some("antigravity-acp".into());
+    s.client = Some(meta.client.unwrap_or_else(|| "antigravity-acp".into()));
     s.cwd = meta.raw_cwd.as_deref().map(tilde);
     if cx.include_titles {
         s.title = meta.title;
@@ -1592,6 +2617,7 @@ mod tests {
             spawn: None,
             match_basis: "t3-link".into(),
             title: Some("SECRET".into()),
+            client: None,
         }
     }
 
@@ -1842,19 +2868,183 @@ mod tests {
     }
 
     #[test]
-    fn index_discovers_nested_and_direct_layouts() {
+    fn index_discovers_nested_orca_cli_and_direct_layouts() {
         let tmp = tempfile::tempdir().unwrap();
         let p1 = tmp.path().join(
             "hash1/antigravity-acp/brain/11111111-1111-1111-1111-111111111111/.system_generated/logs/transcript.jsonl",
         );
-        std::fs::create_dir_all(p1.parent().unwrap()).unwrap();
-        std::fs::write(&p1, "{}\n").unwrap();
+        let p2 = tmp.path().join(
+            "hash2/brain/22222222-2222-2222-2222-222222222222/.system_generated/logs/transcript.jsonl",
+        );
+        let p3 = tmp.path().join(
+            "brain/33333333-3333-3333-3333-333333333333/.system_generated/logs/transcript.jsonl",
+        );
+        for p in [&p1, &p2, &p3] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "{}\n").unwrap();
+        }
         let idx = Index::build(tmp.path());
         assert_eq!(
             idx.transcripts
                 .get("11111111-1111-1111-1111-111111111111")
-                .map(PathBuf::as_path),
+                .map(|e| e.path.as_path()),
             Some(p1.as_path())
+        );
+        assert_eq!(
+            idx.transcripts
+                .get("22222222-2222-2222-2222-222222222222")
+                .map(|e| e.path.as_path()),
+            Some(p2.as_path())
+        );
+        assert_eq!(
+            idx.transcripts
+                .get("33333333-3333-3333-3333-333333333333")
+                .map(|e| e.path.as_path()),
+            Some(p3.as_path())
+        );
+    }
+
+    #[test]
+    fn conversation_summaries_db_and_transcript_cwd_extraction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let brain = tmp.path().join("brain");
+        std::fs::create_dir_all(&brain).unwrap();
+        let db = tmp.path().join("conversation_summaries.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT,
+                workspace_uris TEXT,
+                parent_conversation_id TEXT,
+                nesting_depth INTEGER
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'u1',
+                'Orca Check',
+                '[\"file:///Users/test/Application%20Support/proj\",\"file:///tmp/scratch\"]',
+                '',
+                0
+            );
+            INSERT INTO conversation_summaries VALUES (
+                'u2',
+                'Child',
+                '[\"file:///Users/test/Application%20Support/proj\"]',
+                'u1',
+                1
+            );",
+        )
+        .unwrap();
+        drop(conn);
+
+        let map = load_conversation_summaries(&brain).unwrap();
+        let s1 = &map["u1"];
+        assert_eq!(s1.title.as_deref(), Some("Orca Check"));
+        assert_eq!(
+            s1.workspace_paths,
+            vec!["/Users/test/Application Support/proj", "/tmp/scratch"]
+        );
+        assert_eq!(s1.parent_id, None);
+        let s2 = &map["u2"];
+        assert_eq!(s2.parent_id.as_deref(), Some("u1"));
+        assert_eq!(s2.nesting_depth, Some(1));
+
+        // Fallback transcript cwd extraction handles prompt headers & explicit Cwd,
+        // while ignoring unrelated read_file paths.
+        assert_eq!(
+            extract_transcript_cwd(
+                r#"{"type":"USER_INPUT","content":"Command Working Directory: /work/proj\n"}"#
+            )
+            .as_deref(),
+            Some("/work/proj")
+        );
+        assert_eq!(
+            extract_transcript_cwd(
+                r#"{"type":"USER_INPUT","content":"Active Workspaces:\n- /work/proj/\n"}"#
+            )
+            .as_deref(),
+            Some("/work/proj")
+        );
+        assert_eq!(
+            extract_transcript_cwd(
+                r#"{"type":"PLANNER_RESPONSE","tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/a.rs\""}}]}"#
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn acp_transcript_parses_turns_tokens_tools_errors_and_children() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        let u_child = "cccccccc-1111-2222-3333-444444444444";
+        let text = [
+            r#"{"at":"2026-12-25T19:46:46.000Z","dir":"client","payload":{"id":1,"jsonrpc":"2.0","method":"initialize","params":{}},"run_id":"run-1","session_id":null}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:46.500Z","dir":"client","payload":{"id":2,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/work/proj","model":"gemini-4-neon","options":{"thought_level":"high"}}},"run_id":"run-1","session_id":null}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:47.000Z","dir":"agent","payload":{"id":2,"jsonrpc":"2.0","result":{"sessionId":"11111111-aaaa-bbbb-cccc-222222222222"}},"run_id":"run-1","session_id":null}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:48.000Z","dir":"client","payload":{"id":3,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"SECRET","type":"text"}],"sessionId":"11111111-aaaa-bbbb-cccc-222222222222"}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:49.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"session_info_update","title":"SECRET TITLE"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:49.500Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"usage_update","size":1048576,"used":50000}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:50.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c1","name":"run_command","args":{"CommandLine":"cargo test"}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:52.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","status":"failed","content":[{"content":{"text":"Command exited with code 101.\nfailed"}}]}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            // Duplicate terminal update for c1 must be ignored.
+            r#"{"at":"2026-12-25T19:46:52.100Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","status":"failed","content":[{"content":{"text":"Command exited with code 101.\nfailed"}}]}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:53.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"invoke_subagent","args":{"TypeName":"self"}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            format!(
+                r#"{{"at":"2026-12-25T19:46:54.000Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"c2","name":"invoke_subagent","status":"completed","content":[{{"content":{{"text":"{{\"conversationId\": \"{u_child}\"}}"}}}}]}}}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}}"#
+            ),
+            r#"{"at":"2026-12-25T19:47:00.000Z","dir":"agent","payload":{"id":3,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":10000,"cachedWriteTokens":0,"inputTokens":2000,"outputTokens":500,"thoughtTokens":200,"totalTokens":12500}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+        ]
+        .join("\n");
+
+        let peeked = peek_acp_meta(&text);
+        assert!(peeked.is_acp);
+        assert_eq!(peeked.cwd.as_deref(), Some("/work/proj"));
+        assert_eq!(
+            peeked.session_id.as_deref(),
+            Some("11111111-aaaa-bbbb-cccc-222222222222")
+        );
+        assert_eq!(peeked.title.as_deref(), Some("SECRET TITLE"));
+
+        let mut meta = base_meta();
+        meta.match_basis = "cwd".into();
+        meta.client = Some("agent-board".into());
+        meta.title = None;
+        let p = parse_acp_transcript(
+            "11111111-aaaa-bbbb-cccc-222222222222",
+            Path::new("/tmp/run-1.jsonl"),
+            &text,
+            meta,
+            &cx,
+            &mut stats,
+        );
+        assert_eq!(p.session.source, "antigravity");
+        assert_eq!(p.session.client.as_deref(), Some("agent-board"));
+        assert_eq!(p.session.title, None); // include_titles is false
+        assert_eq!(p.session.turns, Some(1));
+        assert_eq!(p.session.active_ms, Some(12_000));
+        assert_eq!(p.session.context_window, Some(1_048_576));
+        assert_eq!(p.session.max_prompt_tokens, Some(50_000));
+        let tot = p.session.total.as_ref().unwrap();
+        assert_eq!(tot.requests, 1);
+        assert_eq!(tot.tokens.input, 2000);
+        assert_eq!(tot.tokens.cache_read, 10_000);
+        assert_eq!(tot.tokens.output, 500);
+        assert_eq!(tot.tokens.reasoning, 200);
+        assert!(p.session.by_effort.contains_key("high"));
+        assert_eq!(p.session.tools["run_command"].calls, 1);
+        assert_eq!(p.session.tools["run_command"].results, 1);
+        assert_eq!(p.session.tools["run_command"].errors, 1);
+        assert_eq!(
+            p.children,
+            vec![ChildSpawn {
+                conversation_id: u_child.into(),
+                mechanism: "antigravity-subagent".into(),
+                agent_type: Some("self".into()),
+                raw_cwd: None,
+            }]
         );
     }
 
