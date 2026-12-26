@@ -7,16 +7,16 @@ One JSON object per line. The fields:
 | Field | Type | Meaning |
 |---|---|---|
 | `schema` | string | `"rf.session/1"` |
-| `source` | string | `claude`, `codex`, `antigravity` or `t3` |
-| `id` | string | Claude session id; a subagent is `<parent>/agent-<id>`. Codex thread id. Antigravity conversation UUID. T3 thread id. `source:id` is unique. |
+| `source` | string | `antigravity`, `claude`, `codex` or `t3` |
+| `id` | string | Antigravity conversation UUID (or headless ACP `session_id` / `run_id`). Claude session id; a subagent is `<parent>/agent-<id>`. Codex thread id. T3 thread id. `source:id` is unique. |
 | `role` | string | `main` or `subagent` |
-| `spawn` | object or null | `mechanism`: `claude-task`, `codex-spawn`, `antigravity-subagent`, `antigravity-workflow`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
+| `spawn` | object or null | `mechanism`: `antigravity-subagent`, `antigravity-workflow`, `claude-task`, `codex-spawn`, `t3-delegate` or `provider-native` (a T3 mirror of a native subagent). Also `agent_type` and `depth`. |
 | `parent_id` | string or null | Parent session in the same source. |
 | `t3_thread_id`, `t3_link` | string or null | The T3 thread that links to this native session, and the link basis. |
 | `match_basis` | string | See [Selection](configuration.md#selection). |
 | `cwd` | string or null | Working directory, with the home directory shown as `~`. |
 | `title` | string or null | Only with `--include-titles`. |
-| `client` | string or null | Claude `entrypoint`, Codex `originator`, or Antigravity/ACP cockpit entrypoint (e.g. `antigravity-cli`, `agent-board`, `t3-code`, `orca`, `antigravity-acp`). |
+| `client` | string or null | Antigravity/ACP cockpit entrypoint (`antigravity-cli`, `agent-board`, `orca`, `t3-code`, `antigravity-acp`, `antigravity`), Claude `entrypoint`, or Codex `originator`. |
 | `start`, `end` | RFC 3339 or null | First and last record. |
 | `wall_ms` | integer or null | `end - start`. Null when either is unknown. |
 | `active_ms` | integer or null | See [Time](#time). |
@@ -30,7 +30,7 @@ One JSON object per line. The fields:
 | `untracked_tokens` | integer or null | Codex: the counter value a thread that was not forked started from, its own usage in records that are missing or unreadable. Excluded from `total`, which is then a lower bound; see `history-gap`. |
 | `max_prompt_tokens`, `context_window` | integer or null | Largest single-request prompt, and the model's window. |
 | `tools` | map of ToolStat | Per tool name: `calls`, `results`, `errors`, `latency_ms_total`, `latency_ms_max`, `result_chars_total`, `result_chars_max`. |
-| `reads` | object, absent when unknown | File reads that `file-reread` recognises: `calls`, and `result_chars` of their results. Claude: every `Read` call and each `Bash` call that is a read, with the characters of its tool result text. Codex: each `CommandExecution` with a parsed read of a file, with the characters of its recorded `aggregated_output`. That is the whole command's output, and Codex keeps at most 64 KiB of it. A Codex rollout in the legacy history mode keeps no `CommandExecution` items, so it shows no reads, as in `file-reread`. Lab can measure it as `rule: session.reads.result_chars`. Absent for T3 threads, Codex threads whose rollout is missing, and scans written before agentprof recorded it. |
+| `reads` | object, absent when unknown | File reads that `file-reread` recognises: `calls`, and `result_chars` of their results. Antigravity: `read_file`, `view_file` (and `Read` in ACP/turn-items) plus `run_command` calls that are simple file reads. Claude: every `Read` call and each `Bash` call that is a read, with the characters of its tool result text. Codex: each `CommandExecution` with a parsed read of a file, with the characters of its recorded `aggregated_output`. That is the whole command's output, and Codex keeps at most 64 KiB of it. A Codex rollout in the legacy history mode keeps no `CommandExecution` items, so it shows no reads, as in `file-reread`. Lab can measure it as `rule: session.reads.result_chars`. Absent for T3 threads, Codex threads whose rollout is missing, and scans written before agentprof recorded it. |
 | `archive` | object, absent when unknown | Archive lookups; see [Archive lookups](#archive-lookups). `searches`, `opens`, `related`, `no_hit_searches` (integers), and `greps`, `reads` (integers) and `search_share`, `grep_share` (numbers), which are null when the scan has no archive root. Absent as `reads` is. |
 | `error_basis` | string | What counts as a tool error for this source. An archive query (`lab search` or `lab archive find`) that exits 1 found nothing: it is not a tool error and not a failed operation. |
 | `operations` | map of OpStat | Codex `item_completed` kinds: `count`, `failed`, `duration_ms_total`, `duration_ms_max`. |
@@ -42,7 +42,7 @@ One JSON object per line. The fields:
 | `cost` | object | `usd` (null if any request is unpriced), `priced_usd`, `unpriced_requests`, `unpriced_models`, `server_tool_usd`, `basis` |
 | `billing` | object | `mode`: `subscription`, `api`, `passthrough` (Claude: the router left the run's settings alone) or `unknown`. Also `basis` and `plan_type` (Codex rollout `plan_type`, or Antigravity `--antigravity-plan` / `[agentprof] antigravity_plan`). See [Billing mode](configuration.md#billing-mode). |
 | `claude_code_cost_usd` | number or null | Claude Code's own cost counter. Reported, never used. |
-| `transcript` | object or null | `path` (Codex: the newest segment), `status` (`present`, `zstd`, `missing`; Antigravity also `turn-items` when `transcript.jsonl` rotated and activity was reconstructed from T3 `orchestration_v2_projection_turn_items`; Codex also `damaged` or `incomplete`, when the recorded newest segment is missing but earlier ones exist), `lines`, `bad_lines`, `inherited_lines`; `segments` (Codex: every segment file read, oldest first, when there are several or the recorded newest one is missing) and `error` (the read error of a damaged transcript). |
+| `transcript` | object or null | `path` (Codex/ACP: the newest segment), `status` (`present`, `zstd`, `missing`; Antigravity also `turn-items` when `transcript.jsonl` rotated and activity was reconstructed from T3 `orchestration_v2_projection_turn_items`; Codex also `damaged` or `incomplete`, when the recorded newest segment is missing but earlier ones exist), `lines`, `bad_lines`, `inherited_lines`; `segments` (Codex and multi-segment resumed ACP runs: every segment file read, oldest first, when there are several or the recorded newest Codex segment is missing) and `error` (the read error of a damaged transcript). |
 | `t3` | object or null | T3 threads only. `project_id`, `provider`, `runs_by_status`, `runs_by_model`, `runs_by_effort`, `runs_by_provider` (the run's own provider, then status), `archived`, `deleted`, `linked` (`<source>:<id>`), `link_basis`, `unresolved_links`. |
 | `notes` | array of string | Caveats specific to this session, such as an assumed service tier. |
 
@@ -76,7 +76,7 @@ A root is absolute, or relative to the project root. A session that started outs
 | `opens` | The `lab open` and `archive_open` calls among `searches`. |
 | `related` | The `lab related` and `archive_related` calls among `searches`. |
 | `no_hit_searches` | `lab search` and `lab archive find` commands that exited 1. The query must be the only command of the shell call apart from `cd` and `NAME=value` before it, so that the exit status is its own; a `cd` that fails with status 1 is then misread as no hit. Behind a pipe such as `\| head` the status is lost and nothing is counted. For Claude, the result text must start with `Exit code 1`. |
-| `greps` | Shell commands `grep`, `egrep`, `fgrep`, `rg`, `ag` and `git grep` with a path operand under a root, and Claude `Grep` calls whose `path` (default: the working directory) is under a root. Without a path operand, `rg`, `ag`, `git grep` and `grep -r` count when the working directory is under a root and the command does not read a pipe. A path above the root, such as `docs` for the root `docs/research`, is not counted. |
+| `greps` | Shell commands `grep`, `egrep`, `fgrep`, `rg`, `ag` and `git grep` with a path operand under a root, Antigravity `grep_search` calls whose `SearchPath`/`path` is under a root, and Claude `Grep` calls whose `path` (default: the working directory) is under a root. Without a path operand, `rg`, `ag`, `git grep` and `grep -r` count when the working directory is under a root and the command does not read a pipe. A path above the root, such as `docs` for the root `docs/research`, is not counted. |
 | `reads` | The file reads of the `reads` field whose file is under a root. |
 | `search_share` | `searches / (searches + greps)`. Null when both are 0. |
 | `grep_share` | `greps / (searches + greps)`, which is 1 − `search_share`. Null when both are 0. |
@@ -85,16 +85,36 @@ Each shell command counts once, so one `Bash` call with three greps counts three
 
 Lab reads these as lesson metrics: `agentprof:session.archive.searches`, `agentprof:session.archive.greps`, `agentprof:session.archive.reads`, `agentprof:session.archive.search_share`, `agentprof:session.archive.grep_share`, `agentprof:session.archive.no_hit_searches`, `agentprof:session.archive.opens` and `agentprof:session.archive.related`. A null value leaves the session out, so the two shares cover only sessions with at least one lookup. Lab treats a lower value of a session field as better, so a lesson that should raise the use of search measures `grep_share` or `greps`, not `search_share`.
 
+## Antigravity transcripts, ACP, and `run_workflow` attribution
+
+Antigravity sessions come from three transcript forms, preferred in this order for any given conversation/session id:
+
+1. **Native brain transcripts (`<brain>/<uuid>/.system_generated/logs/transcript.jsonl`)** — discovered from standalone `agy` CLI (`~/.gemini/antigravity-cli/brain`), Orca (`~/Library/Application Support/orca/agy-sessions/*/brain`), T3 Code (`~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain`), or custom `cockpit-paths.toml` / `--antigravity-dir` roots. Sibling `conversation_summaries.db` supplies `title`, `workspace_uris`, `parent_conversation_id`/`spawner_conversation_id`, and `nesting_depth` when present. Usage is counted per request from `PLANNER_RESPONSE` and `CHECKPOINT` records (`input_tokens`, `cache_read_tokens`, `output_tokens`).
+2. **Headless ACP JSON-RPC transcripts (`$BOARD_HOME/state/transcripts/**/*.jsonl`)** — parsed when no native brain transcript exists for the same `session_id`. Resumed `session/load` runs sharing a `session_id` are combined into one session (`transcript.segments`). Tool calls (`tool_call` / `tool_call_update`), archive lookups, reads, and errors are tracked directly; tokens come from per-turn `session/prompt` `result.usage` (`inputTokens`, `cachedWriteTokens` mapped to `cache_write_unknown`, `cachedReadTokens`, `outputTokens`, `thoughtTokens` mapped to `reasoning`), while `max_prompt_tokens` and `context_window` come from `usage_update` events so multi-request turn aggregates never falsely trigger `near-context-window` or long-context pricing tiers.
+3. **T3 turn-items fallback (`transcript.status = "turn-items"`)** — when a brain transcript linked from T3 rotated off disk, tool calls, commands, reads, archive lookups, compactions, errors, and timing are reconstructed from T3 `orchestration_v2_projection_turn_items`; token counts remain unknown.
+
+### `invoke_subagent` and `run_workflow` child attribution
+
+Parent Antigravity transcripts recursively discover child conversations via breadth-first search (BFS), emitting each child with `role = "subagent"`, `parent_id`, `spawn.depth` (`parent_depth + 1`), `match_basis = "parent"`, and inherited `cwd` (and retroactively linking children that were eagerly seeded as `main` by `cwd`):
+
+- **`invoke_subagent`** (`spawn.mechanism = "antigravity-subagent"`): extracts `"conversationId"` from the tool result and `spawn.agent_type` from `TypeName`/`Role`.
+- **`run_workflow`** (`spawn.mechanism = "antigravity-workflow"`): extracts child UUIDs and `agent_type` from `- [agent:<type>] <role>: <status> (<uuid>)` lines (stopping at any top-level `Output:` header so script stdout cannot inject bogus children) across three locations:
+  1. Inline `run_workflow` tool results (native `GENERIC` results and ACP `tool_call_update` outputs).
+  2. Companion `.system_generated/tasks/<task>.log` files for backgrounded workflows (including killed, failed, or timed-out runs), strictly scoped to the parent conversation's own `.system_generated/tasks/` directory.
+  3. Companion `.system_generated/steps/<step>/output.txt` files referenced by tool-output truncation headers or background-task completion `SYSTEM_MESSAGE`s for tracked workflow tasks.
+
+Child sessions inherit `run_workflow`'s `Cwd` argument when set, else the parent's `cwd`, and nested `invoke_subagent` / `run_workflow` calls inside child transcripts are followed recursively.
+
 ## Time
 
 - **Wall time** is first record to last record. For T3, it is first run start to last run end. A T3 thread without runs has unknown wall time.
 - **Active time** is model-working time:
+  - **Antigravity:** over turns, the time from `USER_INPUT` (or the initial `SYSTEM_MESSAGE` / `PLANNER_RESPONSE` for subagents) to the turn's last `PLANNER_RESPONSE`, `GENERIC` tool result or `CHECKPOINT`. For headless ACP transcripts, the sum over turns of `session/prompt` result or last `session/update` minus `session/prompt`. When `transcript.jsonl` rotated, reconstructed from T3 `orchestration_v2_projection_turn_items` timestamps.
   - **Claude:** over turns, the time from the prompt to the turn's last assistant record, tool result or interruption. Meta lines (hook output) and system records (local commands, hooks, compaction) do not extend a turn.
   - **Codex:** the sum of `duration_ms` from `task_complete` and `turn_aborted`. A turn without an end event counts up to its last record.
-  - **Antigravity:** over turns, the time from `USER_INPUT` (or the initial `SYSTEM_MESSAGE` / `PLANNER_RESPONSE` for subagents) to the turn's last `PLANNER_RESPONSE`, `GENERIC` tool result or `CHECKPOINT`. When `transcript.jsonl` rotated, reconstructed from `orchestration_v2_projection_turn_items` timestamps.
   - **T3:** the sum over runs of `completedAt − startedAt`.
 - Active time and turns are null, not 0, when the record has no turn events or no timed turn. The unions in `scan.json` leave those sessions out and count them under `sessions_with_unknown_active_time`.
-- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source (`by_source`), Claude plus Codex (`claude_and_codex`), all native sources (`native_sources`), and all sources (`all_sources`).
+- Summing active time over sessions counts parallel subagents twice. `scan.json` `active_union_ms` therefore also gives the length of the union of the intervals: per source (`by_source`), all native sources (`native_sources`), Claude plus Codex (`claude_and_codex`), and all sources (`all_sources`).
 
 ## Cost
 
