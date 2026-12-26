@@ -214,7 +214,11 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
         "**Every cost here is an API-equivalent estimate**: the tokens each request used, priced at the provider's list price for the standard service tier from `pricing.toml` (at the long-context rates for prompts over a model's threshold; see Long-context pricing). It is not an invoice, and it ignores subscriptions. A cost reads \"unknown\" when any request in it has no verified price; the figure after \"≥\" covers the priced requests only.\n"
     );
     let _ = writeln!(o, "- Anthropic: {}", s_(g(&["pricing", "anthropic_basis"])));
-    let _ = writeln!(o, "- OpenAI: {}\n", s_(g(&["pricing", "openai_basis"])));
+    let _ = writeln!(o, "- OpenAI: {}", s_(g(&["pricing", "openai_basis"])));
+    if let Some(google_basis) = g(&["pricing", "google_basis"]).as_str() {
+        let _ = writeln!(o, "- Google: {google_basis}");
+    }
+    let _ = writeln!(o);
 
     // ---- Totals by source.
     let mut by_src: BTreeMap<String, Group> = BTreeMap::new();
@@ -417,7 +421,7 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
     let _ = writeln!(o, "## Billing mode\n");
     let _ = writeln!(
         o,
-        "Whether a session ran on a subscription or the API, where the data says so (Claude: the API-routing log; Codex: a ChatGPT `plan_type` in its rate-limit snapshots).\n"
+        "Whether a session ran on a subscription or the API, where the data or configuration says so (Claude: the API-routing log; Codex: a ChatGPT `plan_type` in its rate-limit snapshots; Antigravity: `--antigravity-billing` / `[agentprof] antigravity_billing` when configured).\n"
     );
     let mut bill: BTreeMap<(String, String, String), Group> = BTreeMap::new();
     for s in sessions.iter().filter(|s| s.source != "t3") {
@@ -932,5 +936,53 @@ mod tests {
         assert_eq!(num(0), "0");
         assert_eq!(num(1234), "1,234");
         assert_eq!(num(1234567), "1,234,567");
+    }
+
+    #[test]
+    fn render_handles_optional_google_pricing_basis_for_backwards_compat() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_scan = |with_google: bool| {
+            let mut pricing = serde_json::json!({
+                "file": "built-in",
+                "anthropic_basis": "anthropic test basis",
+                "openai_basis": "openai test basis",
+            });
+            if with_google {
+                pricing["google_basis"] = serde_json::json!("google test basis");
+            }
+            serde_json::json!({
+                "schema": crate::scan::SCAN_SCHEMA,
+                "tool": "agentprof",
+                "version": env!("CARGO_PKG_VERSION"),
+                "generated_at": "2026-12-27T00:00:00Z",
+                "project": "~/proj",
+                "timezone": "UTC",
+                "pricing": pricing,
+                "archive": {"roots": [], "roots_basis": "none", "sessions": 0, "searches": 0, "opens": 0, "related": 0, "no_hit_searches": 0},
+                "active_union_ms": {"by_source": {}, "native_sources": 0, "all_sources": 0},
+                "coverage": {},
+                "cross_checks": {},
+                "sessions": 0,
+                "findings": 0,
+            })
+        };
+        std::fs::write(dir.path().join("sessions.jsonl"), "").unwrap();
+        std::fs::write(dir.path().join("findings.jsonl"), "").unwrap();
+
+        std::fs::write(
+            dir.path().join("scan.json"),
+            serde_json::to_string(&make_scan(false)).unwrap(),
+        )
+        .unwrap();
+        let old_md = render(dir.path(), 5).unwrap();
+        assert!(!old_md.contains("- Google:"));
+
+        std::fs::write(
+            dir.path().join("scan.json"),
+            serde_json::to_string(&make_scan(true)).unwrap(),
+        )
+        .unwrap();
+        let new_md = render(dir.path(), 5).unwrap();
+        assert!(new_md.contains("- Google: google test basis"), "{new_md}");
     }
 }

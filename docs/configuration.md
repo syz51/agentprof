@@ -44,6 +44,8 @@ Stdout gets a short text summary. With `--format jsonl`, it gets the findings in
 | `--antigravity-dir` | Overrides `cockpit-paths.toml` / default multi-root Antigravity discovery with one directory. Searched for `<hash>/antigravity-acp/brain/<uuid>`, `<hash>/brain/<uuid>`, `brain/<uuid>`, `<uuid>/.system_generated/logs/transcript.jsonl`, and top-level ACP `*.jsonl`. |
 | `--cockpit-paths` | `~/.config/agents/cockpit-paths.toml` (or `COCKPIT_PATHS_CONFIG`), merged with optional host overlay `~/.local/state/agents/cockpit-paths.local.toml` (`COCKPIT_PATHS_LOCAL`). When absent, falls back to `~/.gemini/antigravity-cli/brain`, `$BOARD_HOME/state/transcripts`, Orca `~/Library/Application Support/orca/agy-sessions/*/brain`, and optional T3 paths. |
 | `--billing-log` | `~/.local/state/claude-api/decisions.jsonl` |
+| `--antigravity-billing` | `unknown`. Billing mode for Antigravity sessions (`subscription`, `api`, or `unknown`), since Antigravity transcripts carry no billing mode. |
+| `--antigravity-plan` | Unset. Subscription plan label for Antigravity sessions (for example `google-ai-ultra`, `google-ai-pro`, or `team-standard`); requires `--antigravity-billing subscription`. |
 | `--pricing` | The built-in `pricing.toml`. |
 | `--archive-root DIR` | `[agentprof] archive_roots`, else the directory of `[lab.archive] start`. Repeat the flag for several roots. See [Archive lookups](schemas.md#archive-lookups). |
 | `--timezone` | `[project] timezone`, else the system zone. Used for `by_day`. |
@@ -103,7 +105,7 @@ timezone = "Asia/Tokyo"
 out = "profile"            # relative paths resolve against this file's directory
 t3_project = "0b4c..."
 archive_roots = ["docs/research"]   # see Archive lookups
-# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, antigravity_dir, cockpit_paths, billing_log, pricing
+# claude_dir, codex_db, codex_archive, codex_sessions, t3_db, antigravity_dir, cockpit_paths, billing_log, antigravity_billing, antigravity_plan, pricing
 ```
 
 Flags override the file. Unknown keys in `[agentprof]` are an error. Of the other tools' tables, agentprof reads one key: `[lab.archive] start`, the default for the archive root.
@@ -121,11 +123,11 @@ A session is in scope when one of these holds. `match_basis` records the first t
 
 ## Pricing
 
-`pricing.toml` (schema `agentprof.pricing/1`, embedded into the binary at build time and shipped as a reference copy in release archives) lists, per model:
+`pricing.toml` (schema `agentprof.pricing/1`, embedded into the binary at build time and shipped as a reference copy in release archives) lists, per model across Anthropic, OpenAI, and Google Gemini:
 
-- Standard-tier USD per million tokens for each token class.
+- Standard-tier USD per million tokens for each token class (`input`, `cache_read`, `output`, and optional `cache_write_5m` / `cache_write_1h`).
 - Optional long-context rates and their threshold.
-- An optional context window.
+- An optional context window (Claude and Google Gemini rows).
 - The source URL and the date it was checked.
 
 `[[server_tool]]` rows price server-side tools per 1,000 uses. Edit a copy and pass `--pricing` to change prices. Add a row only with an official source. See [Cost](schemas.md#cost) for per-request pricing mechanics and when a request stays unpriced.
@@ -134,3 +136,4 @@ A session is in scope when one of these holds. `match_basis` records the first t
 
 - **Claude:** the latest decision in the billing log made for the same directory at most 120 s before the session's first record. Otherwise the mode is `unknown`. A decision is a line whose `mode` is `api`, `subscription` or `passthrough`. The log's `refused` lines (written after a refused run) and `cost` lines describe a run that already started, so they never set a mode; `coverage.billing.other_lines` counts them, and `bad_lines` counts lines that do not parse or have another mode. A subagent inherits its session's mode, with a basis that says so; only a subagent whose session is not in the scan is looked up by its own first record.
 - **Codex:** `subscription` when the rollout's rate-limit snapshots carry a `plan_type`. Otherwise the mode is `unknown`.
+- **Antigravity:** native brain transcripts, headless ACP transcripts, and T3 turn items carry no per-session billing or plan metadata, so `billing.mode` defaults to `unknown`. To record how Antigravity sessions were billed (for example a Google AI Ultra/Pro or Team subscription versus pay-as-you-go API / BYOK), set `--antigravity-billing <subscription|api|unknown>` (and optional `--antigravity-plan <name>` when `subscription`) or `[agentprof] antigravity_billing` / `antigravity_plan` in `research.toml`. Regardless of billing mode, `cost.usd` remains an API-equivalent estimate priced at the official Google Gemini API standard paid-tier list prices in `pricing.toml` (matching Claude and Codex subscription sessions).
