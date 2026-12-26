@@ -20,8 +20,11 @@ use serde_json::Value;
 use crate::claude::classify_web_error;
 use crate::cockpit::{self, TranscriptGlob};
 use crate::detect::Trace;
-use crate::pricing::Pricing;
-use crate::session::{Acc, Reads, Session, Spawn, Tokens, Transcript};
+use crate::pricing::{Pricing, RequestCost};
+use crate::session::{
+    Acc, CACHE_BUST_IDLE_GAP_SECS, CACHE_BUST_SPIKE_THRESHOLD, CacheBusts, Reads, Session, Spawn,
+    Tokens, ToolBatching, Transcript, classify_turn_trigger,
+};
 use crate::t3::{self, TurnItem};
 use crate::util::{
     day, display_path, host_of, is_uuid_bytes, normalise_root, parse_ts, resolve_path, shell_read,
@@ -1176,6 +1179,16 @@ pub fn parse_transcript(
     let mut workflow_tasks: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut wf_companions = WorkflowCompanions::new(path, id);
     let mut total = Acc::default();
+    let mut batching = ToolBatching::default();
+    let mut cache_busts = CacheBusts {
+        spike_threshold_tokens: CACHE_BUST_SPIKE_THRESHOLD,
+        idle_gap_secs: CACHE_BUST_IDLE_GAP_SECS,
+        ..CacheBusts::default()
+    };
+    let mut planner_calls = 0u64;
+    let mut prev_planner_ts: Option<i64> = None;
+    let mut prev_step_kind: Option<String> = None;
+    let mut current_trigger: Option<String> = None;
     let mut has_requests = false;
     let mut last_model: Option<String> = None;
     let mut last_effort: Option<String> = None;
@@ -1229,6 +1242,12 @@ pub fn parse_transcript(
                 }
                 turn_start = ts;
                 last_ts = None;
+                let trig = classify_turn_trigger(r.content.as_deref().unwrap_or(""), turns == 0);
+                current_trigger = Some(trig.to_string());
+                s.turns_by_trigger
+                    .entry(trig.to_string())
+                    .or_default()
+                    .add_turn();
                 turns += 1;
             }
             "SYSTEM_MESSAGE" => {
@@ -1238,6 +1257,11 @@ pub fn parse_transcript(
                     && let Some(t) = ts
                 {
                     turn_start = Some(t);
+                    current_trigger = Some("first_prompt".into());
+                    s.turns_by_trigger
+                        .entry("first_prompt".into())
+                        .or_default()
+                        .add_turn();
                     turns += 1;
                 }
                 if !workflow_tasks.is_empty()
@@ -1263,6 +1287,11 @@ pub fn parse_transcript(
                     && let Some(t) = ts
                 {
                     turn_start = Some(t);
+                    current_trigger = Some("unknown".into());
+                    s.turns_by_trigger
+                        .entry("unknown".into())
+                        .or_default()
+                        .add_turn();
                     turns += 1;
                 }
                 if status == "CANCELED" {
@@ -1284,7 +1313,7 @@ pub fn parse_transcript(
                         output: r.output_tokens.unwrap_or(0),
                         ..Tokens::default()
                     };
-                    record_request(
+                    let cost = record_request(
                         &mut s,
                         &mut tr,
                         &mut total,
@@ -1295,6 +1324,50 @@ pub fn parse_transcript(
                         ln,
                         cx,
                     );
+                    if let Some(prev_kind) = prev_step_kind.as_deref() {
+                        s.by_step
+                            .entry(prev_kind.to_string())
+                            .or_default()
+                            .caused_cache_write_tokens += tokens.cache_writes();
+                    }
+                    let tool_calls = r.tool_calls.len() as u64;
+                    let step_kind = r
+                        .tool_calls
+                        .first()
+                        .map(|tc| tc.name.clone().unwrap_or_else(|| "unknown".into()))
+                        .unwrap_or_else(|| "(no-tool)".into());
+                    s.by_step
+                        .entry(step_kind.clone())
+                        .or_default()
+                        .add_request(tool_calls, &tokens, cost);
+                    batching.add_request(tool_calls);
+                    prev_step_kind = Some(step_kind);
+                    if let Some(trig) = current_trigger.as_deref() {
+                        s.turns_by_trigger
+                            .entry(trig.to_string())
+                            .or_default()
+                            .add_request(&tokens, cost);
+                    }
+                    if tokens.prompt() > 0 || tokens.output > 0 {
+                        planner_calls += 1;
+                        if planner_calls > 1 {
+                            cache_busts.max_uncached_input_after_first =
+                                cache_busts.max_uncached_input_after_first.max(tokens.input);
+                            if tokens.input > cache_busts.spike_threshold_tokens {
+                                cache_busts.spikes += 1;
+                                cache_busts.spike_tokens += tokens.input;
+                                if let (Some(prev), Some(cur)) = (prev_planner_ts, ts)
+                                    && cur - prev >= cache_busts.idle_gap_secs as i64 * 1_000
+                                {
+                                    cache_busts.idle_evictions += 1;
+                                    cache_busts.idle_eviction_tokens += tokens.input;
+                                }
+                            }
+                        }
+                        if ts.is_some() {
+                            prev_planner_ts = ts;
+                        }
+                    }
                     has_requests = true;
                 }
                 // Any leftover unreturned calls from an earlier response will not
@@ -1494,6 +1567,7 @@ pub fn parse_transcript(
             "CHECKPOINT" => {
                 s.compactions.count += 1;
                 s.compactions.unknown += 1;
+                prev_step_kind = None;
                 if let Some(t) = ts {
                     last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                 }
@@ -1508,7 +1582,7 @@ pub fn parse_transcript(
                         ..Tokens::default()
                     };
                     let model = last_model.as_deref().unwrap_or("unknown");
-                    record_request(
+                    let cost = record_request(
                         &mut s,
                         &mut tr,
                         &mut total,
@@ -1519,6 +1593,16 @@ pub fn parse_transcript(
                         ln,
                         cx,
                     );
+                    s.by_step
+                        .entry("(checkpoint)".into())
+                        .or_default()
+                        .add_request(0, &tokens, cost);
+                    if let Some(trig) = current_trigger.as_deref() {
+                        s.turns_by_trigger
+                            .entry(trig.to_string())
+                            .or_default()
+                            .add_request(&tokens, cost);
+                    }
                     has_requests = true;
                 }
             }
@@ -1563,6 +1647,10 @@ pub fn parse_transcript(
     s.archive = Some(arch.finish());
     if has_requests {
         s.total = Some(total);
+        s.tool_batching = Some(batching);
+    }
+    if planner_calls > 0 {
+        s.cache_busts = Some(cache_busts);
     }
     let cost_basis = cx
         .pricing
@@ -1594,7 +1682,7 @@ fn record_request(
     ts: Option<i64>,
     ln: u64,
     cx: &Ctx,
-) {
+) -> Option<RequestCost> {
     let prompt = tokens.prompt();
     s.max_prompt_tokens = Some(s.max_prompt_tokens.map_or(prompt, |m| m.max(prompt)));
     if let Some(w) = cx.pricing.model(model).and_then(|m| m.context_window) {
@@ -1621,6 +1709,7 @@ fn record_request(
         .map(|t| day(t, cx.tz))
         .unwrap_or_else(|| "unknown".into());
     s.by_day.entry(d).or_default().add_request(tokens, cost);
+    cost
 }
 
 #[derive(Deserialize, Default)]
@@ -3552,5 +3641,103 @@ Output:
         );
         assert!(pa.session.cost.basis.contains("ACP per-turn"));
         assert_eq!(pa.session.billing.mode, "subscription");
+    }
+
+    #[test]
+    fn antigravity_step_kinds_single_tool_ratio_and_cache_busts() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let billing = BillingPolicy::default();
+        let cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            billing: &billing,
+        };
+        let mut stats = Stats::default();
+
+        // Call 1 (cold start, 35k uncached): NOT counted as a spike; 1 tool call (read_file)
+        // Call 2 (+10s, 20000 uncached): boundary <= 20k, NOT a spike; 2 tool calls (read_file + grep_search)
+        // Call 3 (+20s, 25000 uncached): > 20k spike, gap 20s < 90s -> spike only, NOT idle eviction; 1 tool call (run_command)
+        // Call 4 (+90s, 40000 uncached): > 20k spike, gap == 90s -> BOTH spike and idle eviction; 0 tool calls ((no-tool))
+        // CHECKPOINT: compaction step -> (checkpoint), NOT counted as a planner cache bust
+        // Call 5 (+89s, 20001 uncached): > 20k spike, gap 89s < 90s -> spike only; 1 tool call (read_file)
+        let tr = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T01:00:00Z","content":"start"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:05Z","model":"gemini-4-neon-high","input_tokens":35000,"cache_read_tokens":0,"output_tokens":500,"tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/a.rs\""}}]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:15Z","model":"gemini-4-neon-high","input_tokens":20000,"cache_read_tokens":35000,"output_tokens":400,"tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/b.rs\""}},{"name":"grep_search","args":{"SearchPath":"\"/work/proj\""}}]}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:35Z","model":"gemini-4-neon-high","input_tokens":25000,"cache_read_tokens":10000,"output_tokens":300,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\""}}]}"#,
+            r#"{"step_index":4,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T01:02:00Z","content":"continue"}"#,
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:02:05Z","model":"gemini-4-neon-high","input_tokens":40000,"cache_read_tokens":0,"output_tokens":200,"tool_calls":[]}"#,
+            r#"{"step_index":6,"source":"SYSTEM","type":"CHECKPOINT","status":"DONE","created_at":"2026-12-27T01:02:10Z","input_tokens":1000,"cache_read_tokens":30000,"output_tokens":100}"#,
+            r#"{"step_index":7,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:03:34Z","model":"gemini-4-neon-high","input_tokens":20001,"cache_read_tokens":20000,"output_tokens":150,"tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/c.rs\""}}]}"#,
+        ]
+        .join("\n");
+
+        let p = parse_transcript(
+            "cccccccc-1111-2222-3333-444444444444",
+            Path::new("/tmp/ag714.jsonl"),
+            &tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let s = &p.session;
+
+        // Step kinds: read_file (3 reqs, 2 single-tool), run_command (1 req, 1 single-tool),
+        // (no-tool) (1 req, 0 tool), (checkpoint) (1 req, 0 tool).
+        assert_eq!(s.by_step.len(), 4);
+        let rf = &s.by_step["read_file"];
+        assert_eq!(rf.requests, 3);
+        assert_eq!(rf.tool_requests, 3);
+        assert_eq!(rf.single_tool_requests, 2);
+        assert!((rf.single_tool_ratio.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+        assert_eq!(rf.tokens.input, 35_000 + 20_000 + 20_001);
+        assert_eq!(rf.caused_cache_write_tokens, 0);
+
+        let rc = &s.by_step["run_command"];
+        assert_eq!(rc.requests, 1);
+        assert_eq!(rc.single_tool_requests, 1);
+        assert_eq!(rc.single_tool_ratio, Some(1.0));
+
+        assert_eq!(s.by_step["(no-tool)"].requests, 1);
+        assert_eq!(s.by_step["(no-tool)"].single_tool_ratio, None);
+        assert_eq!(s.by_step["(checkpoint)"].requests, 1);
+        assert_eq!(s.by_step["(checkpoint)"].tokens.output, 100);
+
+        // Session-level tool batching: 4 tool requests (calls 1, 2, 3, 5), 3 single-tool -> 0.75.
+        let tb = s.tool_batching.as_ref().unwrap();
+        assert_eq!(tb.tool_requests, 4);
+        assert_eq!(tb.single_tool_requests, 3);
+        assert!((tb.single_tool_ratio.unwrap() - 0.75).abs() < 1e-12);
+
+        // Cache busts:
+        // - Call 1 (35k): ignored (cold start)
+        // - Call 2 (20000): <= 20000, ignored
+        // - Call 3 (25000, +20s): spike #1
+        // - Call 4 (40000, +90s): spike #2 + idle eviction #1
+        // - Call 5 (20001, +89s from call 4): spike #3 (not idle eviction since 89s < 90s)
+        let cb = s.cache_busts.as_ref().unwrap();
+        assert_eq!(cb.spike_threshold_tokens, 20_000);
+        assert_eq!(cb.idle_gap_secs, 90);
+        assert_eq!(cb.spikes, 3);
+        assert_eq!(cb.spike_tokens, 25_000 + 40_000 + 20_001);
+        assert_eq!(cb.idle_evictions, 1);
+        assert_eq!(cb.idle_eviction_tokens, 40_000);
+        assert_eq!(cb.max_uncached_input_after_first, 40_000);
+
+        // Turns by trigger: first_prompt (1 turn, 3 reqs), user_prompt (1 turn, 3 reqs incl checkpoint).
+        assert_eq!(s.turns, Some(2));
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 3);
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].requests, 3);
+
+        // Exact partition of total.
+        let step_reqs: u64 = s.by_step.values().map(|v| v.requests).sum();
+        assert_eq!(step_reqs, s.total.as_ref().unwrap().requests);
     }
 }

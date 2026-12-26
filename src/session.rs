@@ -209,6 +209,202 @@ pub struct RateLimits {
     pub limit_types: BTreeMap<String, u64>,
 }
 
+/// Default uncached-input threshold (tokens) above which an Antigravity request
+/// after call 1 counts as an uncached-input cache-bust spike.
+pub const CACHE_BUST_SPIKE_THRESHOLD: u64 = 20_000;
+
+/// Default idle gap (seconds) at or above which an Antigravity uncached-input
+/// spike counts as an idle prompt-cache eviction.
+pub const CACHE_BUST_IDLE_GAP_SECS: u64 = 90;
+
+/// Per-step-kind request, token, cost, tool-batching, and caused-cache-write
+/// breakdown. A request's step kind is the tool name of its first tool call,
+/// `"(no-tool)"` for a request with no tool call, or `"(checkpoint)"` for an
+/// Antigravity `CHECKPOINT` compaction request.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct StepStat {
+    pub requests: u64,
+    /// Requests of this kind that issued at least one tool call.
+    pub tool_requests: u64,
+    /// Requests of this kind that issued exactly one tool call.
+    pub single_tool_requests: u64,
+    /// `single_tool_requests / tool_requests`; `None` when `tool_requests == 0`.
+    pub single_tool_ratio: Option<f64>,
+    pub tokens: Tokens,
+    /// API-equivalent estimate in USD; `None` when any request of this kind is unpriced.
+    pub usd: Option<f64>,
+    /// Estimate over the priced requests of this kind only.
+    pub priced_usd: f64,
+    pub unpriced_requests: u64,
+    /// Cache-write tokens of the immediately following request (when no compaction
+    /// intervened), attributed to the step whose output caused the cache write.
+    pub caused_cache_write_tokens: u64,
+}
+
+impl StepStat {
+    pub fn add_request(&mut self, tool_calls: u64, t: &Tokens, cost: Option<RequestCost>) {
+        self.requests += 1;
+        if tool_calls > 0 {
+            self.tool_requests += 1;
+            if tool_calls == 1 {
+                self.single_tool_requests += 1;
+            }
+        }
+        self.tokens.add(t);
+        match cost {
+            Some(c) => self.priced_usd += c.usd,
+            None => self.unpriced_requests += 1,
+        }
+        self.refresh_derived();
+    }
+
+    pub fn merge(&mut self, o: &StepStat) {
+        self.requests += o.requests;
+        self.tool_requests += o.tool_requests;
+        self.single_tool_requests += o.single_tool_requests;
+        self.tokens.add(&o.tokens);
+        self.priced_usd += o.priced_usd;
+        self.unpriced_requests += o.unpriced_requests;
+        self.caused_cache_write_tokens += o.caused_cache_write_tokens;
+        self.refresh_derived();
+    }
+
+    fn refresh_derived(&mut self) {
+        self.single_tool_ratio = (self.tool_requests > 0)
+            .then_some(self.single_tool_requests as f64 / self.tool_requests as f64);
+        self.usd = (self.unpriced_requests == 0).then_some(self.priced_usd);
+    }
+}
+
+/// Session-level tool-call batching across model requests.
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct ToolBatching {
+    /// Requests that issued at least one tool call.
+    pub tool_requests: u64,
+    /// Requests that issued exactly one tool call (unbatched serial call).
+    pub single_tool_requests: u64,
+    /// `single_tool_requests / tool_requests`; `None` when `tool_requests == 0`.
+    pub single_tool_ratio: Option<f64>,
+}
+
+impl ToolBatching {
+    pub fn add_request(&mut self, tool_calls: u64) {
+        if tool_calls > 0 {
+            self.tool_requests += 1;
+            if tool_calls == 1 {
+                self.single_tool_requests += 1;
+            }
+            self.single_tool_ratio =
+                Some(self.single_tool_requests as f64 / self.tool_requests as f64);
+        }
+    }
+
+    pub fn merge(&mut self, o: &ToolBatching) {
+        self.tool_requests += o.tool_requests;
+        self.single_tool_requests += o.single_tool_requests;
+        self.single_tool_ratio = (self.tool_requests > 0)
+            .then_some(self.single_tool_requests as f64 / self.tool_requests as f64);
+    }
+}
+
+/// Per-trigger turn count and attributed requests, tokens and cost.
+/// Trigger keys: `first_prompt`, `user_prompt`, `background_task`,
+/// `monitor_event`, `wake_up_hook` (and `unknown` for prompt-less resumed turns).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
+pub struct TurnTriggerStat {
+    pub turns: u64,
+    pub requests: u64,
+    pub tokens: Tokens,
+    /// API-equivalent estimate in USD; `None` when any request under this trigger is unpriced.
+    pub usd: Option<f64>,
+    /// Estimate over the priced requests under this trigger only.
+    pub priced_usd: f64,
+    pub unpriced_requests: u64,
+}
+
+impl TurnTriggerStat {
+    pub fn add_turn(&mut self) {
+        self.turns += 1;
+        self.usd = (self.unpriced_requests == 0).then_some(self.priced_usd);
+    }
+
+    pub fn add_request(&mut self, t: &Tokens, cost: Option<RequestCost>) {
+        self.requests += 1;
+        self.tokens.add(t);
+        match cost {
+            Some(c) => self.priced_usd += c.usd,
+            None => self.unpriced_requests += 1,
+        }
+        self.usd = (self.unpriced_requests == 0).then_some(self.priced_usd);
+    }
+
+    pub fn merge(&mut self, o: &TurnTriggerStat) {
+        self.turns += o.turns;
+        self.requests += o.requests;
+        self.tokens.add(&o.tokens);
+        self.priced_usd += o.priced_usd;
+        self.unpriced_requests += o.unpriced_requests;
+        self.usd = (self.unpriced_requests == 0).then_some(self.priced_usd);
+    }
+}
+
+/// Classifies a prompt text that starts a turn into its trigger kind.
+pub fn classify_turn_trigger(text: &str, is_first: bool) -> &'static str {
+    if is_first {
+        return "first_prompt";
+    }
+    let t = text.trim_start();
+    if t.starts_with("<task-notification>") || t.contains("<task-notification>") {
+        if t.contains("Monitor event") || t.contains("<task-type>monitor</task-type>") {
+            return "monitor_event";
+        }
+        return "background_task";
+    }
+    if t.starts_with("Stop hook feedback:")
+        || t.starts_with("Wake-up hook:")
+        || t.starts_with("[Wake-up")
+        || (t.starts_with("board ") && t.contains("away from it"))
+    {
+        return "wake_up_hook";
+    }
+    "user_prompt"
+}
+
+/// Per-call uncached-input cache-bust and idle-eviction diagnostics for
+/// Antigravity native transcripts (where `cache_write` is always 0).
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct CacheBusts {
+    /// Threshold (uncached input tokens) above which a request after call 1
+    /// counts as an uncached-input spike (20,000).
+    pub spike_threshold_tokens: u64,
+    /// Gap (seconds) at or above which an uncached-input spike counts as an
+    /// idle prompt-cache eviction (90).
+    pub idle_gap_secs: u64,
+    /// Requests after call 1 with `input > spike_threshold_tokens`.
+    pub spikes: u64,
+    /// Sum of uncached `input` tokens across those spikes.
+    pub spike_tokens: u64,
+    /// Subset of `spikes` whose gap since the previous request was `>= idle_gap_secs`.
+    pub idle_evictions: u64,
+    /// Sum of uncached `input` tokens across those idle evictions.
+    pub idle_eviction_tokens: u64,
+    /// Largest single-request uncached input after call 1.
+    pub max_uncached_input_after_first: u64,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq, Eq)]
+pub struct CompactionEvent {
+    /// `auto`, `manual` or `unknown`.
+    pub trigger: String,
+    /// `compactMetadata.preTokens` when recorded.
+    pub pre_tokens: Option<u64>,
+    /// `compactMetadata.postTokens` when recorded.
+    pub post_tokens: Option<u64>,
+    /// Total cache-write tokens of the first request after this compaction,
+    /// or `None` when no request followed before the next compaction or session end.
+    pub next_request_cache_write_tokens: Option<u64>,
+}
+
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct Compactions {
     pub count: u64,
@@ -216,6 +412,9 @@ pub struct Compactions {
     pub manual: u64,
     /// Compactions whose trigger the record does not state.
     pub unknown: u64,
+    /// Per-compaction details when the transcript records them (Claude).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<CompactionEvent>,
 }
 
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -324,6 +523,20 @@ pub struct Session {
     pub by_model: BTreeMap<String, Acc>,
     pub by_effort: BTreeMap<String, Acc>,
     pub by_day: BTreeMap<String, Acc>,
+    /// Requests, tokens, USD, batching and caused cache writes by step kind
+    /// (first tool name, `"(no-tool)"`, or `"(checkpoint)"`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_step: BTreeMap<String, StepStat>,
+    /// Session-level tool-call batching across model requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_batching: Option<ToolBatching>,
+    /// Turns (and their requests, tokens and cost) by turn trigger.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turns_by_trigger: BTreeMap<String, TurnTriggerStat>,
+    /// Antigravity per-call uncached-input spikes (>20k after call 1) and
+    /// >=90s idle prompt-cache evictions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_busts: Option<CacheBusts>,
     /// Codex `threads.tokens_used` (cumulative counter; may include inherited
     /// history). Never added to totals.
     pub db_tokens_used: Option<u64>,
@@ -389,6 +602,10 @@ impl Session {
             by_model: BTreeMap::new(),
             by_effort: BTreeMap::new(),
             by_day: BTreeMap::new(),
+            by_step: BTreeMap::new(),
+            tool_batching: None,
+            turns_by_trigger: BTreeMap::new(),
+            cache_busts: None,
             db_tokens_used: None,
             inherited_tokens: None,
             untracked_tokens: None,
@@ -515,5 +732,70 @@ mod tests {
         );
         b.merge(&old);
         assert_eq!((b.long_context_requests, b.long_context_usd), (None, None));
+    }
+
+    #[test]
+    fn classify_turn_triggers_and_step_batching_stats() {
+        assert_eq!(classify_turn_trigger("# Worker\n...", true), "first_prompt");
+        assert_eq!(classify_turn_trigger("hello world", true), "first_prompt");
+        assert_eq!(
+            classify_turn_trigger("follow-up question", false),
+            "user_prompt"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "<task-notification><task-id>t1</task-id><summary>bg done</summary></task-notification>",
+                false
+            ),
+            "background_task"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "<task-notification><summary>Monitor event from watcher</summary></task-notification>",
+                false
+            ),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "<task-notification><task-type>monitor</task-type></task-notification>",
+                false
+            ),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_turn_trigger("Stop hook feedback:\n[open-items]: finish filing", false),
+            "wake_up_hook"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "board task-1 is still doing; you have been away from it",
+                false
+            ),
+            "wake_up_hook"
+        );
+
+        let mut st = StepStat::default();
+        let t = Tokens {
+            input: 100,
+            output: 20,
+            ..Tokens::default()
+        };
+        let c = RequestCost {
+            usd: 0.25,
+            long_context: false,
+            long_context_usd: 0.0,
+        };
+        st.add_request(1, &t, Some(c));
+        st.add_request(2, &t, Some(c));
+        assert_eq!(st.requests, 2);
+        assert_eq!(st.tool_requests, 2);
+        assert_eq!(st.single_tool_requests, 1);
+        assert_eq!(st.single_tool_ratio, Some(0.5));
+        assert_eq!(st.usd, Some(0.5));
+        st.add_request(1, &t, None);
+        assert_eq!(st.usd, None);
+        assert_eq!(st.unpriced_requests, 1);
+        assert!((st.single_tool_ratio.unwrap() - 2.0 / 3.0).abs() < 1e-12);
     }
 }
