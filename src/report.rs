@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::detect::{Finding, is_blocked_status, is_failed_status};
-use crate::session::{Acc, Session, ToolStat};
+use crate::session::{Acc, Session, StepStat, ToolBatching, ToolStat, TurnTriggerStat};
 
 /// Checks a record's `schema` against `expected` (`name/major`): the name
 /// must match and the major version must be the one this build reads; a
@@ -65,16 +65,20 @@ fn hours(ms: i64) -> String {
     format!("{:.1}", ms as f64 / 3_600_000.0)
 }
 
-fn usd(a: &Acc) -> String {
-    match a.usd() {
+fn usd_parts(usd_opt: Option<f64>, priced_usd: f64, unpriced_requests: u64) -> String {
+    match usd_opt {
         Some(u) => format!("${u:.2}"),
-        None if a.priced_usd > 0.0 => format!(
+        None if priced_usd > 0.0 => format!(
             "unknown (≥ ${:.2}; {} unpriced)",
-            a.priced_usd,
-            num(a.unpriced_requests)
+            priced_usd,
+            num(unpriced_requests)
         ),
-        None => format!("unknown ({} unpriced)", num(a.unpriced_requests)),
+        None => format!("unknown ({} unpriced)", num(unpriced_requests)),
     }
+}
+
+fn usd(a: &Acc) -> String {
+    usd_parts(a.usd(), a.priced_usd, a.unpriced_requests)
 }
 
 fn pct(a: u64, b: u64) -> String {
@@ -557,6 +561,92 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
 
     archive_section(&mut o, &scan["archive"], &sessions, top);
 
+    // ---- By step kind and tool batching.
+    let mut steps: BTreeMap<(String, String), StepStat> = BTreeMap::new();
+    let mut batching_by_src: BTreeMap<String, ToolBatching> = BTreeMap::new();
+    for s in sessions.iter().filter(|s| s.source != "t3") {
+        for (kind, st) in &s.by_step {
+            steps
+                .entry((s.source.clone(), kind.clone()))
+                .or_default()
+                .merge(st);
+        }
+        if let Some(b) = &s.tool_batching {
+            batching_by_src
+                .entry(s.source.clone())
+                .or_default()
+                .merge(b);
+        }
+    }
+    if !steps.is_empty() {
+        let mut sl: Vec<_> = steps.into_iter().collect();
+        sl.sort_by(|a, b| b.1.requests.cmp(&a.1.requests).then(a.0.cmp(&b.0)));
+        let _ = writeln!(o, "## By step kind\n");
+        let _ = writeln!(
+            o,
+            "| Source / step kind | Requests | Single-tool share | Input (uncached) | Cache write | Cache read | Output | Caused cache writes | API-equivalent cost |"
+        );
+        let _ = writeln!(o, "|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+        for ((src, kind), st) in &sl {
+            let t = &st.tokens;
+            let _ = writeln!(
+                o,
+                "| {src} / {kind} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                num(st.requests),
+                pct(st.single_tool_requests, st.tool_requests),
+                num(t.input),
+                num(t.cache_writes()),
+                num(t.cache_read),
+                num(t.output),
+                num(st.caused_cache_write_tokens),
+                usd_parts(st.usd, st.priced_usd, st.unpriced_requests),
+            );
+        }
+        let _ = writeln!(o);
+        if !batching_by_src.is_empty() {
+            for (src, b) in &batching_by_src {
+                let _ = writeln!(
+                    o,
+                    "- {src} single-tool-call request ratio: {} ({} / {} tool-calling requests)",
+                    pct(b.single_tool_requests, b.tool_requests),
+                    num(b.single_tool_requests),
+                    num(b.tool_requests),
+                );
+            }
+            let _ = writeln!(o);
+        }
+    }
+
+    // ---- Turns by trigger.
+    let mut triggers: BTreeMap<(String, String), TurnTriggerStat> = BTreeMap::new();
+    for s in sessions.iter().filter(|s| s.source != "t3") {
+        for (trig, st) in &s.turns_by_trigger {
+            triggers
+                .entry((s.source.clone(), trig.clone()))
+                .or_default()
+                .merge(st);
+        }
+    }
+    if !triggers.is_empty() {
+        let _ = writeln!(o, "## Turns by trigger\n");
+        let _ = writeln!(
+            o,
+            "| Source / trigger | Turns | Requests | Total tokens | API-equivalent cost |"
+        );
+        let _ = writeln!(o, "|---|---:|---:|---:|---:|");
+        for ((src, trig), st) in &triggers {
+            let _ = writeln!(
+                o,
+                "| {src} / {trig} | {} | {} | {} | {} |",
+                num(st.turns),
+                num(st.requests),
+                num(st.tokens.total()),
+                usd_parts(st.usd, st.priced_usd, st.unpriced_requests),
+            );
+        }
+        let _ = writeln!(o);
+    }
+
     // ---- Web requests.
     let _ = writeln!(o, "## Web requests and blocked access\n");
     let _ = writeln!(
@@ -637,6 +727,9 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
     let (mut sat, mut reached, mut refused, mut maxp) = (0u64, 0u64, 0u64, None::<f64>);
     let (mut comp, mut comp_auto, mut comp_manual, mut aborts) =
         (0u64, 0u64, 0u64, BTreeMap::<String, u64>::new());
+    let (mut comp_events, mut comp_cw_tokens) = (0u64, 0u64);
+    let (mut cb_sessions, mut cb_spikes, mut cb_spike_tok, mut cb_idle, mut cb_idle_tok) =
+        (0u64, 0u64, 0u64, 0u64, 0u64);
     for s in &sessions {
         for (k, v) in &s.api_errors {
             *api.entry(format!("{} / {k}", s.source)).or_default() += v;
@@ -654,6 +747,17 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
             comp += s.compactions.count;
             comp_auto += s.compactions.auto;
             comp_manual += s.compactions.manual;
+            for ev in &s.compactions.events {
+                comp_events += 1;
+                comp_cw_tokens += ev.next_request_cache_write_tokens.unwrap_or(0);
+            }
+            if let Some(cb) = &s.cache_busts {
+                cb_sessions += 1;
+                cb_spikes += cb.spikes;
+                cb_spike_tok += cb.spike_tokens;
+                cb_idle += cb.idle_evictions;
+                cb_idle_tok += cb.idle_eviction_tokens;
+            }
         }
         *aborts.entry(s.source.clone()).or_default() += s.aborts;
     }
@@ -688,6 +792,25 @@ pub fn render(dir: &Path, top: usize) -> Result<String> {
         num(comp_auto),
         num(comp_manual)
     );
+    if comp_events > 0 {
+        let _ = writeln!(
+            o,
+            "  - Recorded compaction events: {}; post-compaction next-request cache writes: {} tokens",
+            num(comp_events),
+            num(comp_cw_tokens)
+        );
+    }
+    if cb_sessions > 0 {
+        let _ = writeln!(
+            o,
+            "- Antigravity cache busts across {} session(s): {} uncached-input spike(s) >20k ({} tokens); {} idle cache eviction(s) ≥90s ({} tokens)",
+            num(cb_sessions),
+            num(cb_spikes),
+            num(cb_spike_tok),
+            num(cb_idle),
+            num(cb_idle_tok)
+        );
+    }
     for (k, v) in &aborts {
         let what = if k == "t3" {
             "runs interrupted or cancelled"

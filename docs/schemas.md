@@ -25,6 +25,10 @@ One JSON object per line. The fields:
 | `total` | Acc or null | Tokens and cost. Null when the source has no per-request data. |
 | `token_basis` | string | How `total` was computed. |
 | `by_model`, `by_effort`, `by_day` | map of Acc | Disjoint partitions of `total`. `by_day` uses the configured time zone. |
+| `by_step` | map of StepStat, absent when empty | Disjoint partition of `total` by step kind (first tool name of the request, `"(no-tool)"` for a request with no tool call, or `"(checkpoint)"` for an Antigravity `CHECKPOINT` call). Each entry has `requests`, `tool_requests`, `single_tool_requests`, `single_tool_ratio` (`single_tool_requests / tool_requests`, null when `tool_requests` is 0), `tokens`, `usd`, `priced_usd`, `unpriced_requests`, and `caused_cache_write_tokens` (the cache-write tokens of the immediately following request when no compaction intervened; the session's first request is session start, and a post-compaction request's write is recorded on the compaction event). Populated for Claude and native Antigravity transcripts. |
+| `tool_batching` | object, absent when unknown | Session-level tool-call batching across model requests: `tool_requests`, `single_tool_requests`, `single_tool_ratio` (`single_tool_requests / tool_requests`, null when `tool_requests` is 0). Populated for Claude and native Antigravity transcripts with requests. |
+| `turns_by_trigger` | map of TurnTriggerStat, absent when empty | Turns (and their attributed `requests`, `tokens`, `usd`, `priced_usd`, `unpriced_requests`) by trigger kind: `first_prompt`, `user_prompt`, `background_task` (`<task-notification>`), `monitor_event` (`<task-notification>` containing `Monitor event` or `<task-type>monitor</task-type>`), `wake_up_hook` (`Stop hook feedback:`, `Wake-up hook:`, `[Wake-up…`, or `board … away from it`), and `unknown` (prompt-less resumed activity). |
+| `cache_busts` | object, absent when unknown | Antigravity native transcript per-call uncached-input diagnostics (where `cache_write` is always 0): `spike_threshold_tokens` (20,000), `idle_gap_secs` (90), `spikes` (requests after call 1 with `input > 20,000`), `spike_tokens`, `idle_evictions` (subset of spikes with ≥ 90 s since the previous request), `idle_eviction_tokens`, and `max_uncached_input_after_first`. |
 | `db_tokens_used` | integer or null | Codex `threads.tokens_used`. Shown for comparison; never added to totals. |
 | `inherited_tokens` | integer or null | Codex: the counter value a forked thread started from, its base thread's usage. Excluded from `total`. |
 | `untracked_tokens` | integer or null | Codex: the counter value a thread that was not forked started from, its own usage in records that are missing or unreadable. Excluded from `total`, which is then a lower bound; see `history-gap`. |
@@ -35,7 +39,7 @@ One JSON object per line. The fields:
 | `error_basis` | string | What counts as a tool error for this source. An archive query (`lab search` or `lab archive find`) that exits 1 found nothing: it is not a tool error and not a failed operation. |
 | `operations` | map of OpStat | Codex `item_completed` kinds: `count`, `failed`, `duration_ms_total`, `duration_ms_max`. |
 | `web` | map | Host, then status, then count. A status is an HTTP code or a failure class: `dns`, `connect-refused`, `connection-reset`, `timeout`, `tls`, `cloudflare-challenge`, `error-other`, `ok` (a successful Claude web search, under host `(web-search)`), `ok-no-status` (Claude: fetched, no code recorded) or `no-status` (Codex page open, no code recorded). |
-| `compactions` | object | `count`, `auto`, `manual`, `unknown` |
+| `compactions` | object | `count`, `auto`, `manual`, `unknown`, plus `events` (absent when empty): per-compaction `{trigger, pre_tokens, post_tokens, next_request_cache_write_tokens}` for Claude `compact_boundary` records (`next_request_cache_write_tokens` is the total cache write of the first request after the compaction, or null when no request followed). |
 | `aborts` | integer | Interrupted or aborted turns. |
 | `api_errors` | map | API error kind, then count. |
 | `rate_limits` | object | `observations`, `max_used_percent`, `saturated_observations` (≥ 100 %), `limit_reached_observations`, `limit_errors` (refused Claude requests), `limit_types` |
@@ -132,6 +136,8 @@ Active Google Gemini / Antigravity models (`gemini-4-carbon`, `gemini-4-neon`, `
 `scan.json` `cost` counts them over the whole scan: `requests`, `unpriced_requests`, `unpriced_sessions` and `unpriced_requests_by_model`. When any request is unpriced, the text summary of `scan` prints the same counts in an `unpriced:` line.
 
 When Codex records no tier, standard is assumed and a note says so.
+
+For Claude Code sessions, the summary call of a compaction is not written to the transcript and is therefore not counted or priced; Claude sessions' `cost.basis` states this explicitly.
 
 ## T3 linkage
 

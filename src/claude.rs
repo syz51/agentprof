@@ -16,7 +16,10 @@ use serde_json::value::RawValue;
 
 use crate::detect::Trace;
 use crate::pricing::{Pricing, RequestCost};
-use crate::session::{Acc, Reads, Session, Spawn, Tokens, ToolStat, Transcript};
+use crate::session::{
+    Acc, CompactionEvent, Reads, Session, Spawn, Tokens, ToolBatching, ToolStat, Transcript,
+    classify_turn_trigger,
+};
 use crate::util::{day, display_path, host_of, parse_ts, shell_read, tilde};
 
 #[derive(Debug, Clone)]
@@ -161,6 +164,10 @@ struct Quota {
 #[derive(Deserialize, Default)]
 struct CompactMeta {
     trigger: Option<String>,
+    #[serde(rename = "preTokens")]
+    pre_tokens: Option<u64>,
+    #[serde(rename = "postTokens")]
+    post_tokens: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -269,6 +276,13 @@ struct Request {
     effort: Option<String>,
     ts: Option<i64>,
     line: u64,
+    /// Deduplicated tool names invoked by this request, in transcript order.
+    tool_names: Vec<String>,
+    /// Trigger of the turn this request belonged to when first seen.
+    trigger: Option<String>,
+    /// Indices into `s.compactions.events` recorded between the previous request
+    /// and this request.
+    compactions_before: Vec<usize>,
 }
 
 struct Pending {
@@ -435,8 +449,9 @@ fn text_of_user_content(raw: &RawValue) -> (bool, bool, String) {
     for b in blocks {
         match b.kind.as_deref() {
             Some("text") => {
-                if !has_text {
-                    first = b.text.unwrap_or_default();
+                let txt = b.text.unwrap_or_default();
+                if !has_text || first.trim().is_empty() {
+                    first = txt;
                 }
                 has_text = true;
             }
@@ -513,6 +528,8 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
     };
     let mut requests: Vec<Request> = Vec::new();
     let mut req_index: HashMap<String, usize> = HashMap::new();
+    let mut pending_compactions: Vec<usize> = Vec::new();
+    let mut current_trigger: Option<String> = None;
     let mut pending: HashMap<String, Pending> = HashMap::new();
     let mut tool_ids: HashSet<String> = HashSet::new();
     let mut tool_use_ids = Vec::new();
@@ -606,6 +623,19 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                         *s.rate_limits.limit_types.entry(lt).or_default() += 1;
                     }
                 }
+                if turn_start.is_none()
+                    && let Some(t) = ts
+                {
+                    // Activity before any prompt (e.g. a resumed session).
+                    turn_start = Some(t);
+                    turns += 1;
+                    current_trigger = Some("unknown".into());
+                    s.turns_by_trigger
+                        .entry("unknown".into())
+                        .or_default()
+                        .add_turn();
+                }
+                let mut cur_req_ix: Option<usize> = None;
                 if model == "<synthetic>" {
                     cx.stats.synthetic_lines += 1;
                 } else if let Some(u) = &msg.usage {
@@ -619,6 +649,7 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                         .unwrap_or_else(|| format!("{id}#line{ln}"));
                     match req_index.get(&key) {
                         Some(&ix) => {
+                            cur_req_ix = Some(ix);
                             let prev = &mut requests[ix];
                             if prev.tokens != tokens {
                                 tr.usage_conflicts += 1;
@@ -630,7 +661,9 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                             }
                         }
                         None => {
-                            req_index.insert(key.clone(), requests.len());
+                            let ix = requests.len();
+                            cur_req_ix = Some(ix);
+                            req_index.insert(key.clone(), ix);
                             requests.push(Request {
                                 key,
                                 model: model.clone(),
@@ -639,16 +672,14 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                                 effort: r.effort.clone(),
                                 ts,
                                 line: ln,
+                                tool_names: Vec::new(),
+                                trigger: current_trigger.clone(),
+                                compactions_before: std::mem::take(&mut pending_compactions),
                             });
                         }
                     }
-                }
-                if turn_start.is_none()
-                    && let Some(t) = ts
-                {
-                    // Activity before any prompt (e.g. a resumed session).
-                    turn_start = Some(t);
-                    turns += 1;
+                } else if let Some(key) = r.request_id.as_ref().or(msg.id.as_ref()) {
+                    cur_req_ix = req_index.get(key).copied();
                 }
                 if let Some(content) = &msg.content {
                     let blocks: Vec<Block> =
@@ -663,6 +694,9 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                         }
                         tool_use_ids.push(tid.clone());
                         let name = b.name.clone().unwrap_or_else(|| "unknown".into());
+                        if let Some(ix) = cur_req_ix {
+                            requests[ix].tool_names.push(name.clone());
+                        }
                         s.tools.entry(name.clone()).or_default().calls += 1;
                         let input = b.input.as_ref();
                         let field = |k: &str| input.and_then(|v| v.get(k)).and_then(|v| v.as_str());
@@ -744,6 +778,12 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                         }
                         turn_start = Some(t);
                         last_ts = None;
+                        let trig = classify_turn_trigger(&first, turns == 0);
+                        current_trigger = Some(trig.to_string());
+                        s.turns_by_trigger
+                            .entry(trig.to_string())
+                            .or_default()
+                            .add_turn();
                         turns += 1;
                     }
                 }
@@ -837,11 +877,28 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
             "system" => {
                 if r.subtype.as_deref() == Some("compact_boundary") {
                     s.compactions.count += 1;
-                    match r.compact.as_ref().and_then(|m| m.trigger.as_deref()) {
-                        Some("auto") => s.compactions.auto += 1,
-                        Some("manual") => s.compactions.manual += 1,
-                        _ => s.compactions.unknown += 1,
-                    }
+                    let trigger = match r.compact.as_ref().and_then(|m| m.trigger.as_deref()) {
+                        Some("auto") => {
+                            s.compactions.auto += 1;
+                            "auto"
+                        }
+                        Some("manual") => {
+                            s.compactions.manual += 1;
+                            "manual"
+                        }
+                        _ => {
+                            s.compactions.unknown += 1;
+                            "unknown"
+                        }
+                    };
+                    let comp_idx = s.compactions.events.len();
+                    s.compactions.events.push(CompactionEvent {
+                        trigger: trigger.into(),
+                        pre_tokens: r.compact.as_ref().and_then(|m| m.pre_tokens),
+                        post_tokens: r.compact.as_ref().and_then(|m| m.post_tokens),
+                        next_request_cache_write_tokens: None,
+                    });
+                    pending_compactions.push(comp_idx);
                 }
             }
             "cost-state" => s.claude_code_cost_usd = r.total_cost_usd.or(s.claude_code_cost_usd),
@@ -881,6 +938,8 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
 
     // Account requests once, globally.
     let mut total = Acc::default();
+    let mut batching = ToolBatching::default();
+    let mut prev_step_kind: Option<String> = None;
     let mut server_usd = 0.0;
     let search_price = cx
         .pricing
@@ -891,6 +950,9 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
         if let Some(owner) = cx.seen.get(&rq.key) {
             if owner != &s.key() {
                 cross_dups += 1;
+            }
+            if !rq.compactions_before.is_empty() {
+                prev_step_kind = None;
             }
             continue;
         }
@@ -942,6 +1004,34 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
             .map(|t| day(t, cx.tz))
             .unwrap_or_else(|| "unknown".into());
         s.by_day.entry(d).or_default().add_request(&rq.tokens, usd);
+        if let Some(&last_comp) = rq.compactions_before.last() {
+            if let Some(ev) = s.compactions.events.get_mut(last_comp) {
+                ev.next_request_cache_write_tokens = Some(rq.tokens.cache_writes());
+            }
+        } else if let Some(prev_kind) = prev_step_kind.as_deref() {
+            s.by_step
+                .entry(prev_kind.to_string())
+                .or_default()
+                .caused_cache_write_tokens += rq.tokens.cache_writes();
+        }
+        let step_kind = rq
+            .tool_names
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "(no-tool)".into());
+        let tool_calls = rq.tool_names.len() as u64;
+        s.by_step
+            .entry(step_kind.clone())
+            .or_default()
+            .add_request(tool_calls, &rq.tokens, usd);
+        batching.add_request(tool_calls);
+        prev_step_kind = Some(step_kind);
+        if let Some(trig) = &rq.trigger {
+            s.turns_by_trigger
+                .entry(trig.clone())
+                .or_default()
+                .add_request(&rq.tokens, usd);
+        }
         let prompt = rq.tokens.prompt();
         if usd.is_some_and(|c| c.long_context) {
             tr.long_context.push((prompt, rq.line));
@@ -960,6 +1050,9 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
             "{cross_dups} request(s) already counted in another transcript were skipped"
         ));
     }
+    if total.requests > 0 {
+        s.tool_batching = Some(batching);
+    }
     s.total = Some(total);
     s.token_basis =
         "claude: message.usage counted once per requestId (else message.id) across all transcripts"
@@ -973,7 +1066,10 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
     if cx.include_titles {
         s.title = title_custom.or(title_ai);
     }
-    let basis = cx.pricing.basis("anthropic");
+    let basis = format!(
+        "{}; compaction summary calls are not in the transcript and are not counted",
+        cx.pricing.basis("anthropic")
+    );
     s.finish_cost(&basis, server_usd);
     s.transcript = Some(transcript);
 
@@ -1448,5 +1544,149 @@ this line is not json
         let n = cwd_needle("/p/q");
         assert_eq!(n, "\"cwd\":\"/p/q");
         assert!(r#"{"cwd":"/p/q/r"}"#.contains(&n));
+    }
+
+    #[test]
+    fn step_kinds_compaction_details_turn_triggers_and_cost_basis() {
+        let text = [
+            // Turn 1: first_prompt
+            r#"{"type":"user","uuid":"u1","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"start task"}}"#,
+            // r1: streamed across 2 lines, single tool call Read, session-start cache write 1000
+            r#"{"type":"assistant","uuid":"a1","requestId":"r1","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:01Z","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"..."}],"usage":{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000}}}}"#,
+            r#"{"type":"assistant","uuid":"a2","requestId":"r1","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:02Z","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"/work/proj/a.rs"}}],"usage":{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":20,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000}}}}"#,
+            r#"{"type":"user","uuid":"u2","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:03Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"file body"}]}}"#,
+            // r2: batched 2 tool calls (Bash + Read), cache write 2500 caused by r1 (Read)
+            r#"{"type":"assistant","uuid":"a3","requestId":"r2","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:04Z","message":{"id":"m2","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu2","name":"Bash","input":{"command":"ls"}},{"type":"tool_use","id":"tu3","name":"Read","input":{"file_path":"/work/proj/b.rs"}}],"usage":{"input_tokens":5,"cache_creation_input_tokens":2500,"cache_read_input_tokens":1000,"output_tokens":30,"cache_creation":{"ephemeral_5m_input_tokens":2500,"ephemeral_1h_input_tokens":0}}}}"#,
+            r#"{"type":"user","uuid":"u3","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:05Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu2","content":"ok"},{"type":"tool_result","tool_use_id":"tu3","content":"b"}]}}"#,
+            // Compaction 1 (auto) with preTokens + postTokens
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"c1","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:06Z","compactMetadata":{"trigger":"auto","preTokens":170000,"postTokens":18000}}"#,
+            r#"{"type":"user","uuid":"u4","sessionId":"s714","cwd":"/work/proj","isCompactSummary":true,"timestamp":"2026-01-01T00:00:06Z","message":{"role":"user","content":"summary"}}"#,
+            // r3: first request after compaction (no-tool reply), cache write 40000 goes to compaction, NOT Bash
+            r#"{"type":"assistant","uuid":"a4","requestId":"r3","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:00:08Z","message":{"id":"m3","model":"claude-opus-5-5","content":[{"type":"text","text":"done turn 1"}],"usage":{"input_tokens":10,"cache_creation_input_tokens":40000,"cache_read_input_tokens":0,"output_tokens":40,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":40000}}}}"#,
+            // Turn 2: background_task
+            r#"{"type":"user","uuid":"u5","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:01:00Z","message":{"role":"user","content":"<task-notification><task-id>bg1</task-id><summary>build finished</summary></task-notification>"}}"#,
+            // r4: no-tool reply, cache write 500 caused by r3 ((no-tool))
+            r#"{"type":"assistant","uuid":"a5","requestId":"r4","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:01:02Z","message":{"id":"m4","model":"claude-opus-5-5","content":[{"type":"text","text":"noted bg"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":500,"cache_read_input_tokens":40000,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":500,"ephemeral_1h_input_tokens":0}}}}"#,
+            // Turn 3: monitor_event
+            r#"{"type":"user","uuid":"u6","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:02:00Z","message":{"role":"user","content":"<task-notification><summary>Monitor event: image ready</summary></task-notification>"}}"#,
+            // r5: Read single-tool, cache write 300 caused by r4 ((no-tool))
+            r#"{"type":"assistant","uuid":"a6","requestId":"r5","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:02:02Z","message":{"id":"m5","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"tu4","name":"Read","input":{"file_path":"/work/proj/c.rs"}}],"usage":{"input_tokens":5,"cache_creation_input_tokens":300,"cache_read_input_tokens":40500,"output_tokens":15,"cache_creation":{"ephemeral_5m_input_tokens":300,"ephemeral_1h_input_tokens":0}}}}"#,
+            // Turn 4: wake_up_hook (Stop hook feedback)
+            r#"{"type":"user","uuid":"u7","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:03:00Z","message":{"role":"user","content":"Stop hook feedback:\n[open-items]: add Open items line"}}"#,
+            // r6: no-tool reply, cache write 200 caused by r5 (Read)
+            r#"{"type":"assistant","uuid":"a7","requestId":"r6","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:03:02Z","message":{"id":"m6","model":"claude-opus-5-5","content":[{"type":"text","text":"Open items: none"}],"usage":{"input_tokens":5,"cache_creation_input_tokens":200,"cache_read_input_tokens":40800,"output_tokens":10,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":0}}}}"#,
+            // Turn 5: user_prompt
+            r#"{"type":"user","uuid":"u8","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:04:00Z","message":{"role":"user","content":"thanks!"}}"#,
+            // Turn 6: wake_up_hook (board nudge)
+            r#"{"type":"user","uuid":"u9","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:05:00Z","message":{"role":"user","content":"board task-714 is still doing; you have been away from it"}}"#,
+            // Compaction 2 at EOF with no following request
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"c2","sessionId":"s714","cwd":"/work/proj","timestamp":"2026-01-01T00:05:05Z","compactMetadata":{"trigger":"manual","preTokens":50000,"postTokens":12000}}"#,
+        ]
+        .join("\n");
+
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let mut seen = HashMap::new();
+        let mut stats = Stats::default();
+        let mut cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            seen: &mut seen,
+            stats: &mut stats,
+        };
+        let c = Candidate {
+            path: "/work/proj/s714.jsonl".into(),
+            stem: "s714".into(),
+            kind: Kind::Main,
+        };
+        let s = parse(&c, &text, &mut cx).session;
+
+        // Cost basis states compaction summary calls are not counted.
+        assert!(
+            s.cost
+                .basis
+                .contains("compaction summary calls are not in the transcript and are not counted"),
+            "{}",
+            s.cost.basis
+        );
+
+        // Step kinds: Read (r1, r5), Bash (r2), (no-tool) (r3, r4, r6).
+        assert_eq!(s.by_step.len(), 3);
+        let read = &s.by_step["Read"];
+        assert_eq!(read.requests, 2);
+        assert_eq!(read.tool_requests, 2);
+        assert_eq!(read.single_tool_requests, 2);
+        assert_eq!(read.single_tool_ratio, Some(1.0));
+        // r1 caused r2's 2500 write; r5 caused r6's 200 write.
+        assert_eq!(read.caused_cache_write_tokens, 2700);
+        assert!(read.usd.unwrap() > 0.0);
+
+        let bash = &s.by_step["Bash"];
+        assert_eq!(bash.requests, 1);
+        assert_eq!(bash.tool_requests, 1);
+        assert_eq!(bash.single_tool_requests, 0);
+        assert_eq!(bash.single_tool_ratio, Some(0.0));
+        // Compaction intervened between r2 (Bash) and r3, so r3's 40000 write goes to compaction, not Bash.
+        assert_eq!(bash.caused_cache_write_tokens, 0);
+
+        let no_tool = &s.by_step["(no-tool)"];
+        assert_eq!(no_tool.requests, 3);
+        assert_eq!(no_tool.tool_requests, 0);
+        assert_eq!(no_tool.single_tool_requests, 0);
+        assert_eq!(no_tool.single_tool_ratio, None);
+        // r3 caused r4's 500 write; r4 caused r5's 300 write.
+        assert_eq!(no_tool.caused_cache_write_tokens, 800);
+
+        // Partition invariant: sum of by_step matches session total.
+        let step_reqs: u64 = s.by_step.values().map(|v| v.requests).sum();
+        let step_usd: f64 = s.by_step.values().map(|v| v.priced_usd).sum();
+        assert_eq!(step_reqs, s.total.as_ref().unwrap().requests);
+        assert!((step_usd - s.cost.usd.unwrap()).abs() < 1e-12);
+
+        // Session tool batching: 3 tool requests (r1: 1, r2: 2, r5: 1) -> 2/3 single-tool.
+        let tb = s.tool_batching.as_ref().unwrap();
+        assert_eq!(tb.tool_requests, 3);
+        assert_eq!(tb.single_tool_requests, 2);
+        assert!((tb.single_tool_ratio.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+
+        // Compaction events: pre_tokens, post_tokens, next_request_cache_write_tokens.
+        assert_eq!(s.compactions.count, 2);
+        assert_eq!(s.compactions.auto, 1);
+        assert_eq!(s.compactions.manual, 1);
+        assert_eq!(s.compactions.events.len(), 2);
+        assert_eq!(s.compactions.events[0].trigger, "auto");
+        assert_eq!(s.compactions.events[0].pre_tokens, Some(170_000));
+        assert_eq!(s.compactions.events[0].post_tokens, Some(18_000));
+        assert_eq!(
+            s.compactions.events[0].next_request_cache_write_tokens,
+            Some(40_000)
+        );
+        assert_eq!(s.compactions.events[1].trigger, "manual");
+        assert_eq!(s.compactions.events[1].pre_tokens, Some(50_000));
+        assert_eq!(s.compactions.events[1].post_tokens, Some(12_000));
+        assert_eq!(
+            s.compactions.events[1].next_request_cache_write_tokens,
+            None
+        );
+
+        // Turns by trigger: all 5 trigger kinds covered and sum == s.turns (6).
+        assert_eq!(s.turns, Some(6));
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 3);
+        assert_eq!(s.turns_by_trigger["background_task"].turns, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].requests, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].turns, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].requests, 1);
+        assert!(s.turns_by_trigger["monitor_event"].usd.unwrap() > 0.0);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].turns, 2);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].requests, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].requests, 0);
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
     }
 }

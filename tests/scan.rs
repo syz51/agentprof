@@ -3012,3 +3012,140 @@ fn gemini_antigravity_pricing_and_subscription_billing_end_to_end() {
             .contains("requires --antigravity-billing subscription")
     );
 }
+
+#[test]
+fn scan_emits_step_kinds_compaction_details_turn_triggers_and_antigravity_cache_busts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj_str = proj.to_string_lossy().into_owned();
+
+    // Claude session with step kinds, compaction pre/post + next cache write, and all 5 triggers.
+    let claude_dir = root.join("claude/projects");
+    let cproj = claude_dir.join("-proj");
+    std::fs::create_dir_all(&cproj).unwrap();
+    let claude_tr = [
+        format!(
+            r#"{{"type":"user","uuid":"u1","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:00:00Z","message":{{"role":"user","content":"start"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"assistant","uuid":"a1","requestId":"rq1","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:00:02Z","message":{{"id":"m1","model":"claude-opus-5-5","content":[{{"type":"tool_use","id":"tu1","name":"Read","input":{{"file_path":"{proj_str}/a.rs"}}}}],"usage":{{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":0,"output_tokens":20,"cache_creation":{{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u2","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:00:03Z","message":{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"tu1","content":"ok"}}]}}}}"#
+        ),
+        format!(
+            r#"{{"type":"assistant","uuid":"a2","requestId":"rq2","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:00:04Z","message":{{"id":"m2","model":"claude-opus-5-5","content":[{{"type":"text","text":"reply"}}],"usage":{{"input_tokens":5,"cache_creation_input_tokens":1200,"cache_read_input_tokens":1000,"output_tokens":15,"cache_creation":{{"ephemeral_5m_input_tokens":1200,"ephemeral_1h_input_tokens":0}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"system","subtype":"compact_boundary","uuid":"cb1","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:00:05Z","compactMetadata":{{"trigger":"auto","preTokens":168000,"postTokens":17000}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u3","sessionId":"sc1","cwd":{proj_str:?},"isCompactSummary":true,"timestamp":"2026-12-26T00:00:05Z","message":{{"role":"user","content":"summary"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u4","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:01:00Z","message":{{"role":"user","content":"<task-notification><summary>Monitor event tick</summary></task-notification>"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"assistant","uuid":"a3","requestId":"rq3","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:01:02Z","message":{{"id":"m3","model":"claude-opus-5-5","content":[{{"type":"text","text":"checked"}}],"usage":{{"input_tokens":5,"cache_creation_input_tokens":38000,"cache_read_input_tokens":0,"output_tokens":10,"cache_creation":{{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":38000}}}}}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u5","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:02:00Z","message":{{"role":"user","content":"<task-notification><summary>bg done</summary></task-notification>"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u6","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:03:00Z","message":{{"role":"user","content":"Stop hook feedback:\n[open-items]: check"}}}}"#
+        ),
+        format!(
+            r#"{{"type":"user","uuid":"u7","sessionId":"sc1","cwd":{proj_str:?},"timestamp":"2026-12-26T00:04:00Z","message":{{"role":"user","content":"looks good"}}}}"#
+        ),
+    ]
+    .join("\n");
+    std::fs::write(cproj.join("sc1.jsonl"), claude_tr + "\n").unwrap();
+
+    // Antigravity native session with step kinds, single-tool ratio, and cache busts (>20k & >=90s).
+    let ag_dir = root.join("ag");
+    let ag_uuid = "71400000-1111-2222-3333-444444444444";
+    let ag_logs = ag_dir
+        .join("brain")
+        .join(ag_uuid)
+        .join(".system_generated/logs");
+    std::fs::create_dir_all(&ag_logs).unwrap();
+    let ag_tr = [
+        format!(
+            r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-26T01:00:00Z","content":"Command Working Directory:\n{proj_str}\ngo"}}"#
+        ),
+        r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T01:00:05Z","model":"gemini-4-neon-high","input_tokens":30000,"cache_read_tokens":0,"output_tokens":400,"tool_calls":[{"name":"read_file","args":{"Path":"\"a.rs\""}}]}"#.to_string(),
+        r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-26T01:01:40Z","model":"gemini-4-neon-high","input_tokens":28000,"cache_read_tokens":0,"output_tokens":300,"tool_calls":[{"name":"read_file","args":{"Path":"\"b.rs\""}},{"name":"edit_file","args":{"Path":"\"b.rs\""}}]}"#.to_string(),
+    ]
+    .join("\n");
+    std::fs::write(ag_logs.join("transcript.jsonl"), ag_tr + "\n").unwrap();
+
+    let out = root.join("out");
+    let res = scan(
+        root,
+        &[
+            "--project",
+            &proj_str,
+            "--out",
+            out.to_str().unwrap(),
+            "--claude-dir",
+            claude_dir.to_str().unwrap(),
+            "--antigravity-dir",
+            ag_dir.to_str().unwrap(),
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            "/nonexistent/t3.sqlite",
+        ],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = read_jsonl(&out.join("sessions.jsonl"));
+    let sc = session(&rows, "claude:sc1");
+    assert_eq!(sc["by_step"]["Read"]["requests"], 1);
+    assert_eq!(sc["by_step"]["Read"]["caused_cache_write_tokens"], 1200);
+    assert_eq!(sc["by_step"]["(no-tool)"]["requests"], 2);
+    assert_eq!(sc["by_step"]["(no-tool)"]["caused_cache_write_tokens"], 0);
+    assert_eq!(sc["compactions"]["events"][0]["pre_tokens"], 168_000);
+    assert_eq!(sc["compactions"]["events"][0]["post_tokens"], 17_000);
+    assert_eq!(
+        sc["compactions"]["events"][0]["next_request_cache_write_tokens"],
+        38_000
+    );
+    assert_eq!(sc["turns_by_trigger"]["first_prompt"]["turns"], 1);
+    assert_eq!(sc["turns_by_trigger"]["monitor_event"]["turns"], 1);
+    assert_eq!(sc["turns_by_trigger"]["background_task"]["turns"], 1);
+    assert_eq!(sc["turns_by_trigger"]["wake_up_hook"]["turns"], 1);
+    assert_eq!(sc["turns_by_trigger"]["user_prompt"]["turns"], 1);
+    assert!(
+        sc["cost"]["basis"]
+            .as_str()
+            .unwrap()
+            .contains("compaction summary calls are not in the transcript and are not counted")
+    );
+
+    let sa = session(&rows, &format!("antigravity:{ag_uuid}"));
+    assert_eq!(sa["by_step"]["read_file"]["requests"], 2);
+    assert_eq!(sa["by_step"]["read_file"]["single_tool_requests"], 1);
+    assert_eq!(sa["by_step"]["read_file"]["single_tool_ratio"], 0.5);
+    assert_eq!(sa["tool_batching"]["single_tool_ratio"], 0.5);
+    assert_eq!(sa["cache_busts"]["spikes"], 1);
+    assert_eq!(sa["cache_busts"]["spike_tokens"], 28_000);
+    assert_eq!(sa["cache_busts"]["idle_evictions"], 1);
+    assert_eq!(sa["cache_busts"]["idle_eviction_tokens"], 28_000);
+
+    let md = report(&out);
+    assert!(md.contains("## By step kind"), "{md}");
+    assert!(md.contains("## Turns by trigger"), "{md}");
+    assert!(
+        md.contains("post-compaction next-request cache writes: 38,000 tokens"),
+        "{md}"
+    );
+    assert!(md.contains("Antigravity cache busts"), "{md}");
+}
