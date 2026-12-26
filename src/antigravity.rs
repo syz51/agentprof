@@ -496,6 +496,33 @@ pub struct Stats {
     pub unreadable_files: u64,
 }
 
+/// Optional user-configured billing policy for Antigravity sessions, since
+/// Antigravity transcripts carry no per-session billing/plan metadata.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BillingPolicy {
+    pub mode: Option<String>,
+    pub plan_type: Option<String>,
+    pub basis: Option<String>,
+}
+
+fn apply_billing(s: &mut Session, policy: &BillingPolicy) {
+    match policy.mode.as_deref() {
+        Some(mode) if mode != "unknown" => {
+            s.billing.mode = mode.to_string();
+            s.billing.plan_type = policy.plan_type.clone();
+            s.billing.basis = policy
+                .basis
+                .clone()
+                .unwrap_or_else(|| "configured antigravity billing policy".into());
+        }
+        _ => {
+            s.billing.mode = "unknown".into();
+            s.billing.plan_type = None;
+            s.billing.basis = "antigravity transcripts carry no billing mode".into();
+        }
+    }
+}
+
 pub struct Ctx<'a> {
     pub pricing: &'a Pricing,
     pub tz: &'a TimeZone,
@@ -503,6 +530,7 @@ pub struct Ctx<'a> {
     pub large_output_chars: u64,
     pub context_ratio: f64,
     pub archive: &'a crate::archive::Config,
+    pub billing: &'a BillingPolicy,
 }
 
 /// Session-level metadata known from T3, `conversation_summaries.db`, an ACP
@@ -566,9 +594,9 @@ struct PendingCall {
 }
 
 /// Splits an optional trailing reasoning-effort suffix (`-minimal`, `-low`,
-/// `-medium`, `-high`) off an Antigravity model string.
+/// `-medium`, `-high`, `-xhigh`) off an Antigravity model string.
 pub fn split_model_effort(model: &str) -> (String, Option<String>) {
-    for suffix in ["minimal", "low", "medium", "high"] {
+    for suffix in ["minimal", "low", "medium", "high", "xhigh"] {
         if let Some(base) = model.strip_suffix(&format!("-{suffix}"))
             && !base.is_empty()
         {
@@ -1536,11 +1564,11 @@ pub fn parse_transcript(
     if has_requests {
         s.total = Some(total);
     }
-    s.finish_cost(
-        "API-equivalent estimate: per-request tokens x pricing.toml (unlisted models stay unknown)",
-        0.0,
-    );
-    s.billing.basis = "antigravity transcripts carry no billing mode".into();
+    let cost_basis = cx
+        .pricing
+        .basis_for_models(s.by_model.keys().map(String::as_str), "google");
+    s.finish_cost(&cost_basis, 0.0);
+    apply_billing(&mut s, cx.billing);
     if orphan_results > 0 {
         s.notes.push(format!(
             "{orphan_results} GENERIC result(s) had no preceding tool call"
@@ -2354,11 +2382,13 @@ pub fn parse_acp_transcripts(
                 .into(),
         );
     }
-    s.finish_cost(
-        "API-equivalent estimate: per-turn ACP tokens x pricing.toml (unlisted models stay unknown)",
-        0.0,
+    let cost_basis = format!(
+        "{} (ACP per-turn token aggregates)",
+        cx.pricing
+            .basis_for_models(s.by_model.keys().map(String::as_str), "google")
     );
-    s.billing.basis = "antigravity transcripts carry no billing mode".into();
+    s.finish_cost(&cost_basis, 0.0);
+    apply_billing(&mut s, cx.billing);
     s.transcript = Some(transcript);
 
     Parsed {
@@ -2728,7 +2758,7 @@ pub fn parse_turn_items(
         "antigravity: transcript.jsonl rotated; token counts unavailable in T3 turn items",
         0.0,
     );
-    s.billing.basis = "antigravity transcripts carry no billing mode".into();
+    apply_billing(&mut s, cx.billing);
     s.transcript = Some(Transcript {
         path: Some(db_disp),
         status: "turn-items".into(),
@@ -2752,6 +2782,12 @@ pub fn parse_turn_items(
 mod tests {
     use super::*;
 
+    static DEFAULT_BILLING: BillingPolicy = BillingPolicy {
+        mode: None,
+        plan_type: None,
+        basis: None,
+    };
+
     fn test_ctx<'a>(pricing: &'a Pricing, tz: &'a TimeZone) -> Ctx<'a> {
         Ctx {
             pricing,
@@ -2760,6 +2796,7 @@ mod tests {
             large_output_chars: 100_000,
             context_ratio: 0.9,
             archive: &crate::archive::TEST,
+            billing: &DEFAULT_BILLING,
         }
     }
 
@@ -2780,6 +2817,14 @@ mod tests {
         assert_eq!(
             split_model_effort("gemini-4-neon-high"),
             ("gemini-4-neon".into(), Some("high".into()))
+        );
+        assert_eq!(
+            split_model_effort("gemini-4-neon-xhigh"),
+            ("gemini-4-neon".into(), Some("xhigh".into()))
+        );
+        assert_eq!(
+            split_model_effort("gemini-helium-xhigh"),
+            ("gemini-helium".into(), Some("xhigh".into()))
         );
         assert_eq!(
             split_model_effort("claude-opus-5-5-medium"),
@@ -2873,9 +2918,18 @@ mod tests {
         assert_eq!(tot.tokens.input, 1500);
         assert_eq!(tot.tokens.cache_read, 25_000);
         assert_eq!(tot.tokens.output, 500);
-        assert_eq!(tot.unpriced_requests, 2);
-        assert_eq!(p.session.cost.usd, None);
-        assert_eq!(p.session.cost.unpriced_models, vec!["gemini-4-neon"]);
+        assert_eq!(tot.unpriced_requests, 0);
+        let expect_usd = (1500.0 * 3.00 + 25_000.0 * 0.15 + 500.0 * 15.00) / 1e6;
+        assert!((p.session.cost.usd.unwrap() - expect_usd).abs() < 1e-12);
+        assert!(p.session.cost.unpriced_models.is_empty());
+        assert!(
+            p.session
+                .cost
+                .basis
+                .contains("google standard service tier")
+        );
+        assert_eq!(p.session.context_window, Some(1_048_576));
+        assert_eq!(p.session.billing.mode, "unknown");
         assert!(p.session.by_effort.contains_key("high"));
         assert_eq!(p.session.compactions.count, 1);
         assert_eq!(p.session.api_errors.get("http_503"), Some(&1));
@@ -3390,5 +3444,113 @@ Output:
                 },
             ]
         );
+    }
+
+    #[test]
+    fn pricing_and_billing_policy_for_gemini_partner_and_unlisted_models() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let sub_policy = BillingPolicy {
+            mode: Some("subscription".into()),
+            plan_type: Some("google-ai-ultra".into()),
+            basis: Some("configured via --antigravity-billing and --antigravity-plan".into()),
+        };
+        let cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            billing: &sub_policy,
+        };
+        let mut stats = Stats::default();
+
+        // Active Gemini 4 models (including -xhigh) plus partner Claude model in one session.
+        let mixed_tr = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T01:00:00Z","content":"hi"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:02Z","model":"gemini-4-neon-xhigh","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":10000,"tool_calls":[]}"#,
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:04Z","model":"gemini-helium-low","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000,"tool_calls":[]}"#,
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:06Z","model":"claude-opus-5-5-high","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000,"tool_calls":[]}"#,
+        ]
+        .join("\n");
+        let p = parse_transcript(
+            "aaaaaaaa-1111-2222-3333-444444444444",
+            Path::new("/tmp/mixed.jsonl"),
+            &mixed_tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let expect_neon = (100_000.0 * 3.00 + 200_000.0 * 0.15 + 10_000.0 * 15.00) / 1e6;
+        let expect_helium = (100_000.0 * 1.50 + 10_000.0 * 7.50) / 1e6;
+        let expect_opus = (100_000.0 * 4.00 + 10_000.0 * 20.00) / 1e6;
+        assert_eq!(p.session.cost.unpriced_requests, 0);
+        assert!(p.session.cost.unpriced_models.is_empty());
+        assert!(
+            (p.session.cost.usd.unwrap() - (expect_neon + expect_helium + expect_opus)).abs()
+                < 1e-12
+        );
+        assert!(p.session.cost.basis.contains("anthropic, google"));
+        assert!(p.session.by_effort.contains_key("xhigh"));
+        assert_eq!(p.session.context_window, Some(1_048_576));
+        assert_eq!(p.session.billing.mode, "subscription");
+        assert_eq!(
+            p.session.billing.plan_type.as_deref(),
+            Some("google-ai-ultra")
+        );
+        assert_eq!(
+            p.session.billing.basis,
+            "configured via --antigravity-billing and --antigravity-plan"
+        );
+
+        // Unlisted model stays unknown/unpriced even when subscription policy is configured.
+        let unlisted_tr = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T01:00:00Z","content":"hi"}"#,
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:02Z","model":"gemini-4-nonesuch-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[]}"#,
+        ]
+        .join("\n");
+        let pu = parse_transcript(
+            "bbbbbbbb-1111-2222-3333-444444444444",
+            Path::new("/tmp/unlisted.jsonl"),
+            &unlisted_tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        assert_eq!(pu.session.cost.usd, None);
+        assert_eq!(pu.session.cost.unpriced_requests, 1);
+        assert_eq!(pu.session.cost.unpriced_models, vec!["gemini-4-nonesuch"]);
+        assert_eq!(pu.session.billing.mode, "subscription");
+
+        // ACP turn with zero cachedWriteTokens is priced; non-zero cachedWriteTokens stays unpriced.
+        let acp_tr = [
+            r#"{"at":"2026-12-27T01:00:00Z","dir":"client","payload":{"id":1,"jsonrpc":"2.0","method":"session/new","params":{"cwd":"/work/proj","model":"gemini-4-neon"}},"run_id":"r1","session_id":"s-acp"}"#,
+            r#"{"at":"2026-12-27T01:00:01Z","dir":"client","payload":{"id":2,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"a","type":"text"}],"sessionId":"s-acp"}},"run_id":"r1","session_id":"s-acp"}"#,
+            r#"{"at":"2026-12-27T01:00:02Z","dir":"agent","payload":{"id":2,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":10000,"cachedWriteTokens":0,"inputTokens":2000,"outputTokens":500,"thoughtTokens":100,"totalTokens":12500}}},"run_id":"r1","session_id":"s-acp"}"#,
+            r#"{"at":"2026-12-27T01:00:03Z","dir":"client","payload":{"id":3,"jsonrpc":"2.0","method":"session/prompt","params":{"prompt":[{"text":"b","type":"text"}],"sessionId":"s-acp"}},"run_id":"r1","session_id":"s-acp"}"#,
+            r#"{"at":"2026-12-27T01:00:04Z","dir":"agent","payload":{"id":3,"jsonrpc":"2.0","result":{"stopReason":"end_turn","usage":{"cachedReadTokens":0,"cachedWriteTokens":500,"inputTokens":1000,"outputTokens":100,"thoughtTokens":0,"totalTokens":1600}}},"run_id":"r1","session_id":"s-acp"}"#,
+        ]
+        .join("\n");
+        let pa = parse_acp_transcript(
+            "s-acp",
+            Path::new("/tmp/acp.jsonl"),
+            &acp_tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let expect_t1 = (2000.0 * 3.00 + 10_000.0 * 0.15 + 500.0 * 15.00) / 1e6;
+        assert_eq!(pa.session.cost.usd, None);
+        assert_eq!(pa.session.cost.unpriced_requests, 1);
+        assert!((pa.session.cost.priced_usd - expect_t1).abs() < 1e-12);
+        assert!(
+            pa.session
+                .cost
+                .basis
+                .contains("google standard service tier")
+        );
+        assert!(pa.session.cost.basis.contains("ACP per-turn"));
+        assert_eq!(pa.session.billing.mode, "subscription");
     }
 }

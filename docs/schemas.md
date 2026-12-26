@@ -40,7 +40,7 @@ One JSON object per line. The fields:
 | `api_errors` | map | API error kind, then count. |
 | `rate_limits` | object | `observations`, `max_used_percent`, `saturated_observations` (≥ 100 %), `limit_reached_observations`, `limit_errors` (refused Claude requests), `limit_types` |
 | `cost` | object | `usd` (null if any request is unpriced), `priced_usd`, `unpriced_requests`, `unpriced_models`, `server_tool_usd`, `basis` |
-| `billing` | object | `mode`: `subscription`, `api`, `passthrough` (Claude: the router left the run's settings alone) or `unknown`. Also `basis` and `plan_type`. See [Billing mode](configuration.md#billing-mode). |
+| `billing` | object | `mode`: `subscription`, `api`, `passthrough` (Claude: the router left the run's settings alone) or `unknown`. Also `basis` and `plan_type` (Codex rollout `plan_type`, or Antigravity `--antigravity-plan` / `[agentprof] antigravity_plan`). See [Billing mode](configuration.md#billing-mode). |
 | `claude_code_cost_usd` | number or null | Claude Code's own cost counter. Reported, never used. |
 | `transcript` | object or null | `path` (Codex: the newest segment), `status` (`present`, `zstd`, `missing`; Antigravity also `turn-items` when `transcript.jsonl` rotated and activity was reconstructed from T3 `orchestration_v2_projection_turn_items`; Codex also `damaged` or `incomplete`, when the recorded newest segment is missing but earlier ones exist), `lines`, `bad_lines`, `inherited_lines`; `segments` (Codex: every segment file read, oldest first, when there are several or the recorded newest one is missing) and `error` (the read error of a damaged transcript). |
 | `t3` | object or null | T3 threads only. `project_id`, `provider`, `runs_by_status`, `runs_by_model`, `runs_by_effort`, `runs_by_provider` (the run's own provider, then status), `archived`, `deleted`, `linked` (`<source>:<id>`), `link_basis`, `unresolved_links`. |
@@ -105,6 +105,9 @@ Cost is an **API-equivalent estimate**: what the counted tokens would cost at th
 - Claude reports an `inference_geo` other than global or `us`. US-only inference costs 1.1×.
 - A cache write has an unknown TTL.
 - Codex reports a service tier other than `default`.
+- An Antigravity ACP turn reports non-zero `cachedWriteTokens` (mapped to `cache_write_unknown`, since no cache-write TTL or rate is priced for Google Gemini rows).
+
+Active Google Gemini / Antigravity models (`gemini-4-carbon`, `gemini-4-neon`, `gemini-helium`, `gemini-4-hydrogen`) are priced at the official Google Gemini API standard paid-tier list prices in `pricing.toml` (flat across their unified 1,048,576-token context window, with thinking tokens billed as output). Trailing effort suffixes (`-minimal`, `-low`, `-medium`, `-high`, `-xhigh`) are stripped before lookup. Subscription-covered Antigravity runs still report this API-equivalent estimate while `billing.mode` records `subscription` when configured via `--antigravity-billing` or `[agentprof] antigravity_billing`.
 
 `scan.json` `cost` counts them over the whole scan: `requests`, `unpriced_requests`, `unpriced_sessions` and `unpriced_requests_by_model`. When any request is unpriced, the text summary of `scan` prints the same counts in an `unpriced:` line.
 

@@ -2790,3 +2790,225 @@ fn eager_cwd_seeded_child_links_to_parent_and_resumed_acp_segments_merge() {
     assert_eq!(sj["coverage"]["antigravity"]["main_sessions"], 2);
     assert_eq!(sj["coverage"]["antigravity"]["subagent_sessions"], 1);
 }
+
+#[test]
+fn gemini_antigravity_pricing_and_subscription_billing_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let proj = root.join("proj");
+    std::fs::create_dir_all(&proj).unwrap();
+    let proj_str = proj.to_string_lossy().to_string();
+
+    let ag_dir = root.join("ag");
+    let u_priced = "11111111-aaaa-bbbb-cccc-000000000001";
+    let u_unlisted = "11111111-aaaa-bbbb-cccc-000000000002";
+
+    let write_tr = |uuid: &str, body: &str| {
+        let p = ag_dir.join(format!("{uuid}/.system_generated/logs/transcript.jsonl"));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    };
+
+    // Active Gemini 4 models (neon-xhigh, helium-low, hydrogen-high, carbon-medium) are all priced.
+    write_tr(
+        u_priced,
+        &[
+            format!(
+                r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T01:00:00Z","content":"Command Working Directory: {proj_str}\nhello"}}"#
+            ),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:02Z","model":"gemini-4-neon-xhigh","input_tokens":100000,"cache_read_tokens":200000,"output_tokens":10000,"tool_calls":[]}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:04Z","model":"gemini-helium-low","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000,"tool_calls":[]}"#.to_string(),
+            r#"{"step_index":3,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:06Z","model":"gemini-4-hydrogen-high","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000,"tool_calls":[]}"#.to_string(),
+            r#"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T01:00:08Z","model":"gemini-4-carbon-medium","input_tokens":100000,"cache_read_tokens":0,"output_tokens":10000,"tool_calls":[]}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // Unlisted model remains unknown/unpriced ("unknown stays unknown").
+    write_tr(
+        u_unlisted,
+        &[
+            format!(
+                r#"{{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-27T02:00:00Z","content":"Command Working Directory: {proj_str}\nhi"}}"#
+            ),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-27T02:00:02Z","model":"gemini-4-nonesuch-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[]}"#.to_string(),
+        ]
+        .join("\n"),
+    );
+
+    // 1. CLI flags: --antigravity-billing subscription --antigravity-plan google-ai-ultra
+    let out_cli = root.join("out-cli");
+    let res = scan(
+        root,
+        &[
+            "--project",
+            &proj_str,
+            "--out",
+            out_cli.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            "/nonexistent/t3.sqlite",
+            "--antigravity-dir",
+            ag_dir.to_str().unwrap(),
+            "--antigravity-billing",
+            "subscription",
+            "--antigravity-plan",
+            "google-ai-ultra",
+        ],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    let rows = read_jsonl(&out_cli.join("sessions.jsonl"));
+    let sp = session(&rows, &format!("antigravity:{u_priced}"));
+    let expect_usd = (100_000.0 * 3.00 + 200_000.0 * 0.15 + 10_000.0 * 15.00) / 1e6
+        + (100_000.0 * 1.50 + 10_000.0 * 7.50) / 1e6
+        + (100_000.0 * 1.50 + 10_000.0 * 7.50) / 1e6
+        + (100_000.0 * 4.00 + 10_000.0 * 20.00) / 1e6;
+    assert_eq!(sp["cost"]["unpriced_requests"], 0);
+    assert_eq!(sp["cost"]["unpriced_models"], json!([]));
+    assert!((sp["cost"]["usd"].as_f64().unwrap() - expect_usd).abs() < 1e-12);
+    assert_eq!(sp["context_window"], 1_048_576);
+    assert_eq!(sp["billing"]["mode"], "subscription");
+    assert_eq!(sp["billing"]["plan_type"], "google-ai-ultra");
+    assert_eq!(
+        sp["billing"]["basis"],
+        "configured via --antigravity-billing and --antigravity-plan"
+    );
+
+    let su = session(&rows, &format!("antigravity:{u_unlisted}"));
+    assert_eq!(su["cost"]["usd"], Value::Null);
+    assert_eq!(su["cost"]["unpriced_requests"], 1);
+    assert_eq!(su["cost"]["unpriced_models"], json!(["gemini-4-nonesuch"]));
+    assert_eq!(su["billing"]["mode"], "subscription");
+
+    let sj = scan_json(&out_cli);
+    assert!(
+        sj["pricing"]["google_basis"]
+            .as_str()
+            .unwrap()
+            .contains("google standard service tier")
+    );
+    assert_eq!(sj["cost"]["requests"], 5);
+    assert_eq!(sj["cost"]["unpriced_requests"], 1);
+    assert_eq!(sj["cost"]["unpriced_sessions"], 1);
+    assert_eq!(
+        sj["cost"]["unpriced_requests_by_model"],
+        json!({"gemini-4-nonesuch": 1})
+    );
+    assert_eq!(
+        sj["coverage"]["billing"]["antigravity"]["mode"],
+        "subscription"
+    );
+    assert_eq!(
+        sj["coverage"]["billing"]["antigravity"]["plan_type"],
+        "google-ai-ultra"
+    );
+    assert_eq!(sj["coverage"]["billing"]["antigravity"]["sessions"], 2);
+
+    let md = report(&out_cli);
+    assert!(md.contains("- Google: API-equivalent estimate:"), "{md}");
+    assert!(
+        md.contains("| antigravity / subscription (google-ai-ultra), 2 sessions |"),
+        "{md}"
+    );
+    assert!(md.contains("| antigravity / gemini-4-neon |"), "{md}");
+    assert!(md.contains("| antigravity / gemini-helium |"), "{md}");
+
+    // 2. research.toml configuration + CLI override.
+    let cfg = proj.join("research.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[agentprof]\nout = \"out-cfg\"\nantigravity_dir = \"{}\"\nantigravity_billing = \"subscription\"\nantigravity_plan = \"google-ai-pro\"\n",
+            ag_dir.display()
+        ),
+    )
+    .unwrap();
+    let res_cfg = scan(
+        &proj,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            "/nonexistent/t3.sqlite",
+        ],
+    );
+    assert_eq!(
+        res_cfg.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res_cfg.stderr)
+    );
+    let cfg_rows = read_jsonl(&proj.join("out-cfg/sessions.jsonl"));
+    let sp_cfg = session(&cfg_rows, &format!("antigravity:{u_priced}"));
+    assert_eq!(sp_cfg["billing"]["mode"], "subscription");
+    assert_eq!(sp_cfg["billing"]["plan_type"], "google-ai-pro");
+    assert_eq!(
+        sp_cfg["billing"]["basis"],
+        "configured via [agentprof] antigravity_billing and [agentprof] antigravity_plan"
+    );
+
+    // 2b. CLI --antigravity-billing api overrides research.toml subscription + plan cleanly.
+    let out_ov = root.join("out-ov");
+    let res_ov = scan(
+        &proj,
+        &[
+            "--config",
+            cfg.to_str().unwrap(),
+            "--out",
+            out_ov.to_str().unwrap(),
+            "--claude-dir",
+            "/nonexistent/claude",
+            "--codex-db",
+            "/nonexistent/codex.sqlite",
+            "--t3-db",
+            "/nonexistent/t3.sqlite",
+            "--antigravity-billing",
+            "api",
+        ],
+    );
+    assert_eq!(
+        res_ov.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&res_ov.stderr)
+    );
+    let ov_rows = read_jsonl(&out_ov.join("sessions.jsonl"));
+    let sp_ov = session(&ov_rows, &format!("antigravity:{u_priced}"));
+    assert_eq!(sp_ov["billing"]["mode"], "api");
+    assert_eq!(sp_ov["billing"]["plan_type"], Value::Null);
+    assert_eq!(
+        sp_ov["billing"]["basis"],
+        "configured via --antigravity-billing"
+    );
+
+    // 3. Invalid --antigravity-plan without subscription mode exits with code 2.
+    let bad = scan(
+        root,
+        &[
+            "--project",
+            &proj_str,
+            "--out",
+            root.join("out-bad").to_str().unwrap(),
+            "--antigravity-plan",
+            "google-ai-ultra",
+        ],
+    );
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad.stderr)
+            .contains("requires --antigravity-billing subscription")
+    );
+}
