@@ -244,6 +244,45 @@ impl Pricing {
             }
         )
     }
+
+    /// One-line description of the prices used across the providers of `models`,
+    /// falling back to `default_provider` when none of `models` appear in `pricing.toml`.
+    pub fn basis_for_models<'a>(
+        &self,
+        models: impl IntoIterator<Item = &'a str>,
+        default_provider: &str,
+    ) -> String {
+        let mut providers: BTreeSet<&str> = BTreeSet::new();
+        for name in models {
+            if let Some(m) = self.model(name) {
+                providers.insert(m.provider.as_str());
+            }
+        }
+        if providers.is_empty() {
+            return self.basis(default_provider);
+        }
+        if providers.len() == 1 {
+            return self.basis(providers.into_iter().next().expect("non-empty"));
+        }
+        let provs: Vec<&str> = providers.iter().copied().collect();
+        let checked: Vec<&str> = self
+            .model
+            .iter()
+            .filter(|m| providers.contains(m.provider.as_str()))
+            .map(|m| m.checked.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        format!(
+            "API-equivalent estimate: per-request tokens x {} standard service tier list prices in pricing.toml, at the long-context rates for prompts over a model's threshold (checked {}); not an invoice",
+            provs.join(", "),
+            if checked.is_empty() {
+                "never".to_string()
+            } else {
+                checked.join(", ")
+            }
+        )
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +294,72 @@ mod tests {
         let p = Pricing::load(None).unwrap();
         assert!(p.model("claude-opus-5-5").is_some());
         assert!(p.model("gpt-6.1-sol").is_some());
+        for m in [
+            "gemini-4-carbon",
+            "gemini-4-neon",
+            "gemini-helium",
+            "gemini-4-hydrogen",
+        ] {
+            let row = p.model(m).unwrap_or_else(|| panic!("missing {m}"));
+            assert_eq!(row.provider, "google");
+            assert_eq!(row.context_window, Some(1_048_576));
+        }
+    }
+
+    #[test]
+    fn google_gemini_request_cost_and_basis() {
+        let p = Pricing::load(None).unwrap();
+        let t = Tokens {
+            input: 1_000_000,
+            cache_read: 1_000_000,
+            output: 1_000_000,
+            ..Tokens::default()
+        };
+        let neon = p
+            .request_cost("gemini-4-neon", &t, t.prompt(), 1.0)
+            .unwrap();
+        assert!(!neon.long_context);
+        assert_eq!(neon.long_context_usd, 0.0);
+        assert!((neon.usd - (3.00 + 0.15 + 15.00)).abs() < 1e-9);
+
+        let helium = p
+            .request_cost("gemini-helium", &t, t.prompt(), 1.0)
+            .unwrap();
+        assert!((helium.usd - (1.50 + 0.075 + 7.50)).abs() < 1e-9);
+
+        let carbon = p
+            .request_cost("gemini-4-carbon", &t, t.prompt(), 1.0)
+            .unwrap();
+        assert!((carbon.usd - (4.00 + 0.20 + 20.00)).abs() < 1e-9);
+
+        let hydrogen = p
+            .request_cost("gemini-4-hydrogen", &t, t.prompt(), 1.0)
+            .unwrap();
+        assert!((hydrogen.usd - (1.50 + 0.075 + 7.50)).abs() < 1e-9);
+
+        // Cache writes are unpriced for Gemini 4 rows; unknown Gemini models stay unpriced.
+        let cw = Tokens {
+            cache_write_unknown: 100,
+            ..Tokens::default()
+        };
+        assert_eq!(p.request_cost("gemini-4-neon", &cw, cw.prompt(), 1.0), None);
+        assert_eq!(
+            p.request_cost("gemini-4-unknown", &t, t.prompt(), 1.0),
+            None
+        );
+
+        let gb = p.basis("google");
+        assert!(gb.contains("google standard service tier"), "{gb}");
+        assert!(gb.contains("2026-12-27"), "{gb}");
+        assert_eq!(p.basis_for_models(["gemini-4-neon"], "google"), gb);
+        let mixed = p.basis_for_models(["gemini-4-neon", "claude-opus-5-5"], "google");
+        assert!(
+            mixed.contains("anthropic, google")
+                && mixed.contains("2026-11-07")
+                && mixed.contains("2026-12-27"),
+            "{mixed}"
+        );
+        assert_eq!(p.basis_for_models(["gemini-4-unknown"], "google"), gb);
     }
 
     #[test]

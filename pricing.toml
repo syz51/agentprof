@@ -7,16 +7,18 @@
 #   input          uncached input tokens
 #   cache_write_5m Anthropic 5-minute cache writes
 #   cache_write_1h Anthropic 1-hour cache writes
-#   cache_read     cache hits (Anthropic) / cached input (OpenAI)
+#   cache_read     cache hits (Anthropic) / cached input (OpenAI) / context caching (Google)
 #   output         output tokens, including reasoning/thinking tokens
 #
 # long_context: a request whose prompt (uncached input + cache writes + cache
 # reads) exceeds `threshold_tokens` is priced with the long-context rates.
 #
-# context_window (Claude rows only) is the documented maximum context, used by
-# the near-context-window rule. Source: each model's page under
-# https://platform.claude.com/docs/en/about-claude/models/overview (checked
-# 2026-11-07). Codex sessions use the window recorded in their own rollouts.
+# context_window (Claude and Google Gemini rows) is the documented maximum
+# context, used by the near-context-window rule. Sources: Claude model pages
+# under https://platform.claude.com/docs/en/about-claude/models/overview
+# (checked 2026-11-07) and Google Gemini model pages under
+# https://ai.google.dev/gemini-api/docs/models (checked 2026-12-27). Codex
+# sessions use the window recorded in their own rollouts.
 schema = "agentprof.pricing/1"
 
 [[model]]
@@ -173,6 +175,50 @@ threshold_tokens = 272000
 input = 0.20
 cache_read = 0.02
 output = 0.75
+
+[[model]]
+provider = "google"
+model = "gemini-4-carbon"
+input = 4.00
+cache_read = 0.20
+output = 20.00
+context_window = 1048576
+source = "https://ai.google.dev/gemini-api/docs/pricing"
+checked = "2026-12-27"
+notes = "Standard paid tier (global). Thinking tokens are billed as output. Implicit caching only ($0.20/1M reads; cache writes are unpriced here). Unified 1M (1,048,576) context window with flat pricing."
+
+[[model]]
+provider = "google"
+model = "gemini-4-neon"
+input = 3.00
+cache_read = 0.15
+output = 15.00
+context_window = 1048576
+source = "https://ai.google.dev/gemini-api/docs/pricing"
+checked = "2026-12-27"
+notes = "Standard paid tier (global). Thinking tokens are billed as output. Implicit caching only ($0.15/1M reads; cache writes are unpriced here). Unified 1M (1,048,576) context window with flat pricing."
+
+[[model]]
+provider = "google"
+model = "gemini-helium"
+input = 1.50
+cache_read = 0.075
+output = 7.50
+context_window = 1048576
+source = "https://ai.google.dev/gemini-api/docs/pricing"
+checked = "2026-12-27"
+notes = "Standard paid tier (global). Thinking tokens are billed as output. Implicit caching only ($0.075/1M reads; cache writes are unpriced here). Unified 1M (1,048,576) context window with flat pricing."
+
+[[model]]
+provider = "google"
+model = "gemini-4-hydrogen"
+input = 1.50
+cache_read = 0.075
+output = 7.50
+context_window = 1048576
+source = "https://ai.google.dev/gemini-api/docs/pricing"
+checked = "2026-12-27"
+notes = "Standard paid tier (global). Thinking tokens are billed as output. Implicit caching only ($0.075/1M reads; cache writes are unpriced here). Unified 1M (1,048,576) context window with flat pricing."
 
 [[server_tool]]
 provider = "anthropic"

@@ -32,6 +32,23 @@ pub enum Format {
     Jsonl,
 }
 
+#[derive(Copy, Clone, Debug, ValueEnum, PartialEq, Eq)]
+pub enum AntigravityBilling {
+    Subscription,
+    Api,
+    Unknown,
+}
+
+impl AntigravityBilling {
+    fn as_str(self) -> &'static str {
+        match self {
+            AntigravityBilling::Subscription => "subscription",
+            AntigravityBilling::Api => "api",
+            AntigravityBilling::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 pub struct ScanArgs {
     /// Project root; sessions whose working directory is this path or below it are selected.
@@ -71,6 +88,12 @@ pub struct ScanArgs {
     /// API-routing log [default: ~/.local/state/claude-api/decisions.jsonl]
     #[arg(long)]
     pub billing_log: Option<PathBuf>,
+    /// Billing mode for Antigravity sessions (transcripts carry no billing mode) [default: unknown]
+    #[arg(long, value_enum)]
+    pub antigravity_billing: Option<AntigravityBilling>,
+    /// Subscription plan label for Antigravity sessions (requires --antigravity-billing subscription)
+    #[arg(long)]
+    pub antigravity_plan: Option<String>,
     /// Pricing file [default: the built-in pricing.toml]
     #[arg(long)]
     pub pricing: Option<PathBuf>,
@@ -134,6 +157,8 @@ struct AgentprofTable {
     antigravity_dir: Option<PathBuf>,
     cockpit_paths: Option<PathBuf>,
     billing_log: Option<PathBuf>,
+    antigravity_billing: Option<String>,
+    antigravity_plan: Option<String>,
     pricing: Option<PathBuf>,
     archive_roots: Option<Vec<String>>,
 }
@@ -177,6 +202,7 @@ struct Inputs {
     cockpit: cockpit::Registry,
     cockpit_env: cockpit::Env,
     billing_log: PathBuf,
+    antigravity_billing: antigravity::BillingPolicy,
     pricing: Option<PathBuf>,
     tz: TimeZone,
     tz_name: String,
@@ -202,6 +228,81 @@ fn absolute_clean(p: &Path) -> Result<PathBuf> {
         }
     }
     Ok(out)
+}
+
+fn resolve_antigravity_billing(
+    cli_mode: Option<AntigravityBilling>,
+    cli_plan: Option<&str>,
+    cfg_mode: Option<&str>,
+    cfg_plan: Option<&str>,
+) -> Result<antigravity::BillingPolicy> {
+    let mode_and_src = match cli_mode {
+        Some(m) => Some((m.as_str(), "--antigravity-billing")),
+        None => match cfg_mode {
+            Some(raw) => {
+                let norm = match raw.trim() {
+                    "subscription" => "subscription",
+                    "api" => "api",
+                    "unknown" => "unknown",
+                    other => bail!(
+                        "invalid [agentprof] antigravity_billing {:?}: expected \"subscription\", \"api\", or \"unknown\"",
+                        other
+                    ),
+                };
+                Some((norm, "[agentprof] antigravity_billing"))
+            }
+            None => None,
+        },
+    };
+    let clean_plan = |raw: &str, src: &str| -> Result<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            bail!("{src} must not be empty");
+        }
+        Ok(trimmed.to_string())
+    };
+    let plan_and_src = match cli_plan {
+        Some(p) => Some((clean_plan(p, "--antigravity-plan")?, "--antigravity-plan")),
+        None => match cfg_plan {
+            // If CLI explicitly overrode billing mode away from subscription, ignore config plan.
+            Some(_) if cli_mode.is_some_and(|m| m != AntigravityBilling::Subscription) => None,
+            Some(p) => Some((
+                clean_plan(p, "[agentprof] antigravity_plan")?,
+                "[agentprof] antigravity_plan",
+            )),
+            None => None,
+        },
+    };
+    let Some((mode, mode_src)) = mode_and_src else {
+        if let Some((_, plan_src)) = plan_and_src {
+            bail!(
+                "{plan_src} requires --antigravity-billing subscription (or [agentprof] antigravity_billing = \"subscription\")"
+            );
+        }
+        return Ok(antigravity::BillingPolicy::default());
+    };
+    if mode != "subscription"
+        && let Some((_, plan_src)) = plan_and_src
+    {
+        bail!(
+            "{plan_src} requires --antigravity-billing subscription (or [agentprof] antigravity_billing = \"subscription\")"
+        );
+    }
+    if mode == "unknown" {
+        return Ok(antigravity::BillingPolicy::default());
+    }
+    let (plan_type, basis) = match plan_and_src {
+        Some((plan, plan_src)) => (
+            Some(plan),
+            format!("configured via {mode_src} and {plan_src}"),
+        ),
+        None => (None, format!("configured via {mode_src}")),
+    };
+    Ok(antigravity::BillingPolicy {
+        mode: Some(mode.to_string()),
+        plan_type,
+        basis: Some(basis),
+    })
 }
 
 fn resolve(a: &ScanArgs) -> Result<Inputs> {
@@ -268,6 +369,12 @@ fn resolve(a: &ScanArgs) -> Result<Inputs> {
     let explicit_t3_db = a.t3_db.clone().or(rel(ap.t3_db));
     let t3_db = explicit_t3_db.or_else(|| cockpit_reg.default_t3_db(&cockpit_env));
     let antigravity_dir = a.antigravity_dir.clone().or(rel(ap.antigravity_dir));
+    let antigravity_billing = resolve_antigravity_billing(
+        a.antigravity_billing,
+        a.antigravity_plan.as_deref(),
+        ap.antigravity_billing.as_deref(),
+        ap.antigravity_plan.as_deref(),
+    )?;
     let tz_name = a.timezone.clone().or(cfg.project.timezone);
     let (tz, tz_name) = match tz_name {
         Some(n) => (
@@ -313,6 +420,7 @@ fn resolve(a: &ScanArgs) -> Result<Inputs> {
             .clone()
             .or(rel(ap.billing_log))
             .unwrap_or(h.join(".local/state/claude-api/decisions.jsonl")),
+        antigravity_billing,
         pricing: a.pricing.clone().or(rel(ap.pricing)),
         tz,
         tz_name,
@@ -1194,6 +1302,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             large_output_chars: th.large_output_chars,
             context_ratio: th.context_ratio,
             archive: &inp.archive,
+            billing: &inp.antigravity_billing,
         };
         // Process main seeds first (BFS through `invoke_subagent` / `run_workflow`
         // children), holding seeded subagents in `pending_subs` so any child
@@ -1718,6 +1827,25 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             s.billing.basis = "billing log absent".into();
         }
     }
+    if let Some(mode) = &inp.antigravity_billing.mode
+        && mode != "unknown"
+    {
+        let ag_sessions = sessions
+            .iter()
+            .filter(|s| s.source == "antigravity")
+            .count();
+        if let Some(obj) = billing_cov.as_object_mut() {
+            obj.insert(
+                "antigravity".into(),
+                json!({
+                    "mode": mode,
+                    "plan_type": inp.antigravity_billing.plan_type,
+                    "basis": inp.antigravity_billing.basis,
+                    "sessions": ag_sessions,
+                }),
+            );
+        }
+    }
     coverage.insert("billing".into(), billing_cov);
 
     // ---- Detectors.
@@ -1820,6 +1948,7 @@ pub fn run(a: &ScanArgs) -> Result<Outcome> {
             "file": inp.pricing.as_deref().map(display_path).unwrap_or_else(|| "built-in".into()),
             "anthropic_basis": pricing.basis("anthropic"),
             "openai_basis": pricing.basis("openai"),
+            "google_basis": pricing.basis("google"),
             "models": pricing.model.iter().map(|m| json!({"model": m.model, "provider": m.provider, "source": m.source, "checked": m.checked, "notes": m.notes})).collect::<Vec<_>>(),
             "server_tools": pricing.server_tool.iter().map(|t| json!({"provider": t.provider, "name": t.name, "usd_per_1000": t.usd_per_1000, "source": t.source, "checked": t.checked})).collect::<Vec<_>>(),
         },
@@ -2013,5 +2142,59 @@ mod tests {
         assert_eq!(fork_outcome(None, 300, 0), "zero_base");
         assert_eq!(fork_outcome(None, 9000, 8000), "parent_unavailable");
         assert_eq!(fork_outcome(Some(&parent), 9000, 7000), "mismatched");
+    }
+
+    #[test]
+    fn antigravity_billing_resolution_and_validation() {
+        let def = resolve_antigravity_billing(None, None, None, None).unwrap();
+        assert_eq!(def, antigravity::BillingPolicy::default());
+
+        let sub = resolve_antigravity_billing(
+            Some(AntigravityBilling::Subscription),
+            Some("google-ai-ultra"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(sub.mode.as_deref(), Some("subscription"));
+        assert_eq!(sub.plan_type.as_deref(), Some("google-ai-ultra"));
+        assert_eq!(
+            sub.basis.as_deref(),
+            Some("configured via --antigravity-billing and --antigravity-plan")
+        );
+
+        // CLI override to `api` cleanly drops a config-file subscription plan.
+        let ov = resolve_antigravity_billing(
+            Some(AntigravityBilling::Api),
+            None,
+            Some("subscription"),
+            Some("google-ai-ultra"),
+        )
+        .unwrap();
+        assert_eq!(ov.mode.as_deref(), Some("api"));
+        assert_eq!(ov.plan_type, None);
+
+        // Plan without subscription mode is rejected.
+        assert!(resolve_antigravity_billing(None, Some("google-ai-ultra"), None, None).is_err());
+        assert!(
+            resolve_antigravity_billing(
+                Some(AntigravityBilling::Api),
+                Some("google-ai-ultra"),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        // Empty plan or invalid config mode is rejected.
+        assert!(
+            resolve_antigravity_billing(
+                Some(AntigravityBilling::Subscription),
+                Some("   "),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(resolve_antigravity_billing(None, None, Some("bogus"), None).is_err());
     }
 }
