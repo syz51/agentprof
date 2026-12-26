@@ -20,7 +20,7 @@ pub fn fmt_ts(ms: i64) -> String {
 /// Calendar day of `ms` in `tz`, as `YYYY-MM-DD`.
 pub fn day(ms: i64, tz: &TimeZone) -> String {
     match Timestamp::from_millisecond(ms) {
-        Ok(t) => t.to_zoned(tz.clone()).date().to_string(),
+        Ok(t) => t.to_zoned_datetime(tz.clone()).date().to_string(),
         Err(_) => "unknown".to_string(),
     }
 }
