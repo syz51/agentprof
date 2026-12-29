@@ -23,7 +23,8 @@ use crate::detect::Trace;
 use crate::pricing::{Pricing, RequestCost};
 use crate::session::{
     Acc, CACHE_BUST_IDLE_GAP_SECS, CACHE_BUST_SPIKE_THRESHOLD, CacheBusts, Reads, Session, Spawn,
-    Tokens, ToolBatching, Transcript, classify_turn_trigger,
+    Tokens, ToolBatching, Transcript, classify_system_message_trigger, classify_turn_trigger,
+    parse_antigravity_message, unwrap_system_message,
 };
 use crate::t3::{self, TurnItem};
 use crate::util::{
@@ -566,6 +567,7 @@ pub struct Parsed {
 
 #[derive(Deserialize, Default)]
 struct Rec {
+    source: Option<String>,
     #[serde(rename = "type")]
     kind: Option<String>,
     status: Option<String>,
@@ -1138,6 +1140,11 @@ pub fn classify_error_message(err: &str) -> Option<(String, Option<String>)> {
     }
 }
 
+fn is_sdk_hook_injection(source: Option<&str>, unwrapped: &str) -> bool {
+    source == Some("SYSTEM_SDK")
+        || unwrapped.starts_with("The following system message was injected by a ")
+}
+
 /// Parses one Antigravity `transcript.jsonl` already read into memory.
 pub fn parse_transcript(
     id: &str,
@@ -1177,6 +1184,7 @@ pub fn parse_transcript(
     let mut pending: VecDeque<PendingCall> = VecDeque::new();
     let mut children: Vec<ChildSpawn> = Vec::new();
     let mut workflow_tasks: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut scheduled_tasks: HashSet<String> = HashSet::new();
     let mut wf_companions = WorkflowCompanions::new(path, id);
     let mut total = Acc::default();
     let mut batching = ToolBatching::default();
@@ -1196,6 +1204,7 @@ pub fn parse_transcript(
     let mut end: Option<i64> = None;
     let mut turn_start: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
+    let mut turn_ended = false;
     let mut turns = 0u64;
     let mut active = 0i64;
     let mut timed = 0u64;
@@ -1242,6 +1251,7 @@ pub fn parse_transcript(
                 }
                 turn_start = ts;
                 last_ts = None;
+                turn_ended = false;
                 let trig = classify_turn_trigger(r.content.as_deref().unwrap_or(""), turns == 0);
                 current_trigger = Some(trig.to_string());
                 s.turns_by_trigger
@@ -1251,21 +1261,53 @@ pub fn parse_transcript(
                 turns += 1;
             }
             "SYSTEM_MESSAGE" => {
-                // Subagent transcripts begin with a SYSTEM_MESSAGE prompt rather
-                // than USER_INPUT.
+                let content = r.content.as_deref().unwrap_or("");
+                let unwrapped = unwrap_system_message(content);
                 if turn_start.is_none()
+                    && !is_sdk_hook_injection(r.source.as_deref(), unwrapped)
                     && let Some(t) = ts
                 {
+                    // Subagent transcripts begin with a SYSTEM_MESSAGE prompt rather
+                    // than USER_INPUT.
                     turn_start = Some(t);
+                    last_ts = None;
+                    turn_ended = false;
+                    tr.times.push(t);
                     current_trigger = Some("first_prompt".into());
                     s.turns_by_trigger
                         .entry("first_prompt".into())
                         .or_default()
                         .add_turn();
                     turns += 1;
+                } else if turn_ended
+                    && pending.is_empty()
+                    && !is_sdk_hook_injection(r.source.as_deref(), unwrapped)
+                    && let Some(t) = ts
+                {
+                    // Reactive wakeup after a completed no-tool PLANNER_RESPONSE:
+                    // close the previous turn so the idle wait is excluded from
+                    // active_ms, then open a new turn for the wakeup.
+                    if let (Some(st), Some(lt)) = (turn_start, last_ts) {
+                        active += (lt - st).max(0);
+                        timed += 1;
+                        tr.intervals.push((st, lt.max(st)));
+                    }
+                    turn_start = Some(t);
+                    last_ts = None;
+                    turn_ended = false;
+                    tr.times.push(t);
+                    let is_scheduled = parse_antigravity_message(unwrapped)
+                        .and_then(|(sender, _)| sender)
+                        .is_some_and(|sender| scheduled_tasks.contains(sender));
+                    let trig = classify_system_message_trigger(content, false, is_scheduled);
+                    current_trigger = Some(trig.to_string());
+                    s.turns_by_trigger
+                        .entry(trig.to_string())
+                        .or_default()
+                        .add_turn();
+                    turns += 1;
                 }
                 if !workflow_tasks.is_empty()
-                    && let Some(content) = r.content.as_deref()
                     && let Some((tid, wf_cwd)) = extract_system_message_task_ids(content)
                         .into_iter()
                         .find_map(|tid| workflow_tasks.get(&tid).cloned().map(|cwd| (tid, cwd)))
@@ -1373,6 +1415,7 @@ pub fn parse_transcript(
                 // Any leftover unreturned calls from an earlier response will not
                 // match subsequent GENERIC steps after a new PLANNER_RESPONSE.
                 pending.clear();
+                turn_ended = r.tool_calls.is_empty();
                 for tc in &r.tool_calls {
                     let name = tc.name.clone().unwrap_or_else(|| "unknown".into());
                     s.tools.entry(name.clone()).or_default().calls += 1;
@@ -1502,6 +1545,10 @@ pub fn parse_transcript(
                                 &mut children,
                             );
                         }
+                    } else if pc.name == "schedule"
+                        && let Some(task_id) = extract_background_task_id(body)
+                    {
+                        scheduled_tasks.insert(task_id);
                     }
                 }
                 let Some(p) = p else {
@@ -1635,7 +1682,7 @@ pub fn parse_transcript(
     s.turns = (turns > 0).then_some(turns);
     s.active_ms = (timed > 0).then_some(active);
     s.active_basis =
-        "antigravity: sum over turns of (last PLANNER_RESPONSE/GENERIC/CHECKPOINT - USER_INPUT)"
+        "antigravity: sum over turns of (last PLANNER_RESPONSE/GENERIC/CHECKPOINT - turn start USER_INPUT or reactive SYSTEM_MESSAGE)"
             .into();
     s.error_basis =
         "antigravity: GENERIC status ERROR/INVALID, error field, or non-zero run_command exit code"
@@ -3739,5 +3786,166 @@ Output:
         // Exact partition of total.
         let step_reqs: u64 = s.by_step.values().map(|v| v.requests).sum();
         assert_eq!(step_reqs, s.total.as_ref().unwrap().requests);
+    }
+
+    #[test]
+    fn antigravity_reactive_system_message_wakeups_split_turns_and_exclude_idle_ms() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let billing = BillingPolicy::default();
+        let cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            billing: &billing,
+        };
+        let mut stats = Stats::default();
+        let conv = "dddddddd-1111-2222-3333-444444444444";
+        let child = "eeeeeeee-1111-2222-3333-444444444444";
+
+        // Turn 1 (first_prompt): 01:00:00 -> 01:00:10 (10s active)
+        //   includes SessionStart SYSTEM_SDK hook right after USER_INPUT (must not split)
+        //   schedules task-2 and runs background command task-1, then ends with no-tool PLANNER_RESPONSE
+        // Idle gap: 5m (01:00:10 -> 01:05:10, 300s excluded)
+        //   PreInvocation SYSTEM_SDK arrives right before reactive wakeup (must not steal trigger)
+        // Turn 2 (background_task): 01:05:10 -> 01:05:18 (8s active)
+        //   also has a back-to-back second SYSTEM_MESSAGE before PLANNER_RESPONSE (must not open empty turn)
+        // Idle gap: 3m (01:05:18 -> 01:08:18, 180s excluded)
+        // Turn 3 (monitor_event from tracked schedule task-2): 01:08:18 -> 01:08:23 (5s active)
+        // Idle gap: 2m (01:08:23 -> 01:10:23, 120s excluded)
+        // Turn 4 (subagent_message from child UUID): 01:10:23 -> 01:10:30 (7s active)
+        // Idle gap: 1m (01:10:30 -> 01:11:30, 60s excluded)
+        // Turn 5 (wake_up_hook Stop hook blocked termination): 01:11:30 -> 01:11:34 (4s active)
+        let tr = [
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","status":"DONE","created_at":"2026-12-28T01:00:00Z","content":"run checks"}"#.to_string(),
+            r#"{"step_index":1,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:00:01Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a SessionStart hook:\nboard state\n</SYSTEM_MESSAGE>"}"#.to_string(),
+            r#"{"step_index":2,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:00:04Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[{"name":"run_command","args":{"CommandLine":"\"cargo test\""}},{"name":"schedule","args":{"DurationSeconds":"180","Prompt":"\"check status\""}}]}"#.to_string(),
+            format!(
+                r#"{{"step_index":3,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-28T01:00:05Z","content":"Created At: 2026-12-28T01:00:05Z\nTool is running as a background task with task id: {conv}/task-1"}}"#
+            ),
+            format!(
+                r#"{{"step_index":4,"source":"MODEL","type":"GENERIC","status":"RUNNING","created_at":"2026-12-28T01:00:06Z","content":"Created At: 2026-12-28T01:00:06Z\nTool is running as a background task with task id: {conv}/task-2\nTask Description: Timer: 3m, Prompt: check status"}}"#
+            ),
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:00:10Z","model":"gemini-4-neon-high","input_tokens":500,"cache_read_tokens":1000,"output_tokens":50,"tool_calls":[]}"#.to_string(),
+            r#"{"step_index":6,"source":"SYSTEM_SDK","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:05:10Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\nreminder\n</SYSTEM_MESSAGE>"}"#.to_string(),
+            format!(
+                r#"{{"step_index":7,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:05:10Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T01:05:10Z sender={conv}/task-1 priority=MESSAGE_PRIORITY_HIGH content=Task id \"{conv}/task-1\" finished with result:\nCommand exited with code 0.\n</SYSTEM_MESSAGE>"}}"#
+            ),
+            format!(
+                r#"{{"step_index":8,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:05:10Z","content":"[Message] sender={conv}/task-99 content=Background command is still running after 180s: other"}}"#
+            ),
+            r#"{"step_index":9,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:05:18Z","model":"gemini-4-neon-high","input_tokens":2000,"cache_read_tokens":1500,"output_tokens":200,"tool_calls":[]}"#.to_string(),
+            format!(
+                r#"{{"step_index":10,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:08:18Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T01:08:18Z sender={conv}/task-2 priority=MESSAGE_PRIORITY_HIGH content=check status\n</SYSTEM_MESSAGE>"}}"#
+            ),
+            r#"{"step_index":11,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:08:23Z","model":"gemini-4-neon-high","input_tokens":800,"cache_read_tokens":3000,"output_tokens":80,"tool_calls":[]}"#.to_string(),
+            format!(
+                r#"{{"step_index":12,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:10:23Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T01:10:23Z sender={child} priority=MESSAGE_PRIORITY_HIGH content=diff review ok\n</SYSTEM_MESSAGE>"}}"#
+            ),
+            r#"{"step_index":13,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:10:30Z","model":"gemini-4-neon-high","input_tokens":900,"cache_read_tokens":4000,"output_tokens":90,"tool_calls":[]}"#.to_string(),
+            r#"{"step_index":14,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T01:11:30Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\nStop hook blocked termination: Your tool-using reply has no `Open items:` label.\n</SYSTEM_MESSAGE>"}"#.to_string(),
+            r#"{"step_index":15,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T01:11:34Z","model":"gemini-4-neon-high","input_tokens":400,"cache_read_tokens":5000,"output_tokens":40,"tool_calls":[]}"#.to_string(),
+        ]
+        .join("\n");
+
+        let p = parse_transcript(
+            conv,
+            Path::new("/tmp/ag-wakeup.jsonl"),
+            &tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let s = &p.session;
+
+        assert_eq!(s.turns, Some(5));
+        assert_eq!(s.open_turns, 0);
+        // Active time = 10s + 8s + 5s + 7s + 4s = 34s (660s of idle waits excluded).
+        assert_eq!(s.active_ms, Some(34_000));
+        assert_eq!(s.wall_ms, Some(694_000));
+        assert_eq!(p.trace.intervals.len(), 5);
+
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 2);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.input, 1500);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.cache_read, 1000);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.output, 150);
+
+        let bg = &s.turns_by_trigger["background_task"];
+        assert_eq!(bg.turns, 1);
+        assert_eq!(bg.requests, 1);
+        assert_eq!(bg.tokens.input, 2000);
+        assert_eq!(bg.tokens.cache_read, 1500);
+        assert_eq!(bg.tokens.output, 200);
+        let expect_bg_usd = (2000.0 * 3.00 + 1500.0 * 0.15 + 200.0 * 15.00) / 1e6;
+        assert!((bg.usd.unwrap() - expect_bg_usd).abs() < 1e-12);
+
+        assert_eq!(s.turns_by_trigger["monitor_event"].turns, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].requests, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].tokens.input, 800);
+
+        assert_eq!(s.turns_by_trigger["subagent_message"].turns, 1);
+        assert_eq!(s.turns_by_trigger["subagent_message"].requests, 1);
+        assert_eq!(s.turns_by_trigger["subagent_message"].tokens.input, 900);
+
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].turns, 1);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].requests, 1);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].tokens.input, 400);
+
+        // Exact partition of total requests and cost.
+        let trig_reqs: u64 = s.turns_by_trigger.values().map(|v| v.requests).sum();
+        let trig_usd: f64 = s.turns_by_trigger.values().map(|v| v.priced_usd).sum();
+        assert_eq!(trig_reqs, s.total.as_ref().unwrap().requests);
+        assert!((trig_usd - s.cost.priced_usd).abs() < 1e-12);
+    }
+
+    #[test]
+    fn antigravity_subagent_initial_and_mid_tool_loop_system_messages() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        let parent = "11111111-2222-3333-4444-555555555555";
+        let conv = "ffffffff-1111-2222-3333-444444444444";
+
+        // Subagent starts with SYSTEM_MESSAGE (turn 1 -> first_prompt), enters an active tool loop,
+        // receives a mid-turn SYSTEM_MESSAGE both before and after GENERIC (neither must split the
+        // turn or corrupt active_ms), and finishes with a no-tool PLANNER_RESPONSE at +12s.
+        let tr = [
+            format!(
+                r#"{{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T02:00:00Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T02:00:00Z sender={parent} priority=MESSAGE_PRIORITY_HIGH content=review diff\n</SYSTEM_MESSAGE>"}}"#
+            ),
+            r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T02:00:03Z","model":"gemini-4-neon-high","input_tokens":1000,"cache_read_tokens":0,"output_tokens":100,"tool_calls":[{"name":"read_file","args":{"Path":"\"/work/proj/a.rs\""}}]}"#.to_string(),
+            format!(
+                r#"{{"step_index":2,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T02:00:04Z","content":"[Message] sender={conv}/task-1 content=Task id \"{conv}/task-1\" finished with result:\nok"}}"#
+            ),
+            r#"{"step_index":3,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"2026-12-28T02:00:05Z","content":"Created At: 2026-12-28T02:00:04Z\nCompleted At: 2026-12-28T02:00:05Z\nfn main() {}"}"#.to_string(),
+            format!(
+                r#"{{"step_index":4,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-28T02:00:06Z","content":"[Message] sender={conv}/task-2 content=Task id \"{conv}/task-2\" finished with result:\nok"}}"#
+            ),
+            r#"{"step_index":5,"source":"MODEL","type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-28T02:00:12Z","model":"gemini-4-neon-high","input_tokens":600,"cache_read_tokens":1000,"output_tokens":80,"tool_calls":[]}"#.to_string(),
+        ]
+        .join("\n");
+
+        let p = parse_transcript(
+            conv,
+            Path::new("/tmp/ag-sub-midturn.jsonl"),
+            &tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let s = &p.session;
+
+        assert_eq!(s.turns, Some(1));
+        assert_eq!(s.open_turns, 0);
+        assert_eq!(s.active_ms, Some(12_000));
+        assert_eq!(s.turns_by_trigger.len(), 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 2);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.input, 1600);
     }
 }
