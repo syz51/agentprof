@@ -309,7 +309,8 @@ impl ToolBatching {
 
 /// Per-trigger turn count and attributed requests, tokens and cost.
 /// Trigger keys: `first_prompt`, `user_prompt`, `background_task`,
-/// `monitor_event`, `wake_up_hook` (and `unknown` for prompt-less resumed turns).
+/// `monitor_event`, `subagent_message`, `wake_up_hook`, `system_message`
+/// (and `unknown` for prompt-less resumed turns).
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 pub struct TurnTriggerStat {
     pub turns: u64,
@@ -348,26 +349,133 @@ impl TurnTriggerStat {
     }
 }
 
+/// Unwraps Antigravity's outer `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` envelope
+/// when present, leaving bare messages untouched.
+pub(crate) fn unwrap_system_message(text: &str) -> &str {
+    let trimmed = text.trim();
+    let inner = if trimmed.starts_with("The following is a <SYSTEM_MESSAGE>")
+        && let Some(idx) = trimmed.find("\n<SYSTEM_MESSAGE>")
+    {
+        trimmed[idx + "\n<SYSTEM_MESSAGE>".len()..].trim_start_matches(['\r', '\n'])
+    } else if let Some(rest) = trimmed.strip_prefix("<SYSTEM_MESSAGE>") {
+        rest.trim_start_matches(['\r', '\n'])
+    } else {
+        trimmed
+    };
+    inner
+        .trim_end()
+        .strip_suffix("</SYSTEM_MESSAGE>")
+        .map_or(inner, str::trim_end)
+        .trim_start()
+}
+
+/// Parses an Antigravity `[Message] ... content=...` header into `(sender, content)`.
+pub(crate) fn parse_antigravity_message(body: &str) -> Option<(Option<&str>, &str)> {
+    let rest = body.strip_prefix("[Message] ")?;
+    let first_line_end = rest.find('\n').unwrap_or(rest.len());
+    let first_line = &rest[..first_line_end];
+    let (header, content) = match first_line.find(" content=") {
+        Some(i) => (&first_line[..i], &rest[i + " content=".len()..]),
+        None => match first_line.strip_prefix("content=") {
+            Some(_) => ("", &rest["content=".len()..]),
+            None => (first_line, ""),
+        },
+    };
+    let sender = header
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("sender="))
+        .filter(|s| !s.is_empty());
+    Some((sender, content))
+}
+
+fn is_wake_up_hook(t: &str) -> bool {
+    t.starts_with("Stop hook feedback:")
+        || t.starts_with("Stop hook blocked termination:")
+        || t.starts_with("Wake-up hook:")
+        || t.starts_with("[Wake-up")
+        || (t.starts_with("board ") && t.contains("away from it"))
+}
+
+fn is_monitor_head(t: &str) -> bool {
+    let first_line = t.trim_start().lines().next().unwrap_or("");
+    first_line.starts_with("Monitor event")
+        || first_line.starts_with("Monitor:")
+        || first_line.contains("<task-type>monitor</task-type>")
+        || first_line.starts_with("Timer:")
+        || first_line.starts_with("Cron:")
+        || first_line.starts_with("[Timer")
+        || first_line.starts_with("[Monitor")
+        || first_line.starts_with("[Cron")
+        || first_line.starts_with("Scheduled timer")
+        || first_line.starts_with("Scheduled cron")
+}
+
+fn classify_non_user_trigger(t: &str, is_scheduled_task: bool) -> Option<&'static str> {
+    if t.starts_with("<task-notification>") || t.contains("<task-notification>") {
+        if t.contains("Monitor event") || t.contains("<task-type>monitor</task-type>") {
+            return Some("monitor_event");
+        }
+        return Some("background_task");
+    }
+    if is_wake_up_hook(t) {
+        return Some("wake_up_hook");
+    }
+    if let Some((sender, msg_content)) = parse_antigravity_message(t) {
+        let mc = msg_content.trim_start();
+        if is_scheduled_task {
+            return Some("monitor_event");
+        }
+        if mc.starts_with("Task id \"") || mc.starts_with("Background command is still running") {
+            return Some("background_task");
+        }
+        if sender.is_some_and(|s| {
+            crate::util::is_uuid_bytes(s.as_bytes())
+                || s.starts_with("subagent:")
+                || s.starts_with("agent:")
+        }) {
+            return Some("subagent_message");
+        }
+        if is_monitor_head(mc) {
+            return Some("monitor_event");
+        }
+        if sender.is_some_and(|s| s.contains("/task-")) {
+            return Some("background_task");
+        }
+        if is_wake_up_hook(mc) {
+            return Some("wake_up_hook");
+        }
+    }
+    None
+}
+
 /// Classifies a prompt text that starts a turn into its trigger kind.
 pub fn classify_turn_trigger(text: &str, is_first: bool) -> &'static str {
     if is_first {
         return "first_prompt";
     }
-    let t = text.trim_start();
-    if t.starts_with("<task-notification>") || t.contains("<task-notification>") {
-        if t.contains("Monitor event") || t.contains("<task-type>monitor</task-type>") {
-            return "monitor_event";
-        }
-        return "background_task";
+    let t = unwrap_system_message(text);
+    classify_non_user_trigger(t, false).unwrap_or("user_prompt")
+}
+
+/// Classifies an Antigravity `SYSTEM_MESSAGE` that opens a turn into its trigger kind.
+/// Unlike [`classify_turn_trigger`], unrecognized `SYSTEM_MESSAGE` envelopes fall back
+/// to `system_message` rather than `user_prompt`.
+pub fn classify_system_message_trigger(
+    text: &str,
+    is_first: bool,
+    is_scheduled_task: bool,
+) -> &'static str {
+    if is_first {
+        return "first_prompt";
     }
-    if t.starts_with("Stop hook feedback:")
-        || t.starts_with("Wake-up hook:")
-        || t.starts_with("[Wake-up")
-        || (t.starts_with("board ") && t.contains("away from it"))
-    {
-        return "wake_up_hook";
+    let t = unwrap_system_message(text);
+    if let Some(trig) = classify_non_user_trigger(t, is_scheduled_task) {
+        return trig;
     }
-    "user_prompt"
+    if is_monitor_head(t) {
+        return "monitor_event";
+    }
+    "system_message"
 }
 
 /// Per-call uncached-input cache-bust and idle-eviction diagnostics for
@@ -773,6 +881,70 @@ mod tests {
                 false
             ),
             "wake_up_hook"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-28T08:06:55Z sender=6d8f9e69-19b9-45a3-950c-36ec6a4f265b/task-10 priority=MESSAGE_PRIORITY_HIGH content=Task id \"6d8f9e69-19b9-45a3-950c-36ec6a4f265b/task-10\" finished with result:\nMonitor event in stdout\n</SYSTEM_MESSAGE>",
+                false,
+                false
+            ),
+            "background_task"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] timestamp=2026-12-28T16:59:32Z sender=296c52b2-a2b2-4202-823f-e638c9c51a0a/task-47 priority=MESSAGE_PRIORITY_HIGH content=Background command is still running after 180s: cargo test",
+                false,
+                false
+            ),
+            "background_task"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] timestamp=2026-12-28T13:56:00Z sender=e70d8406-c612-4f10-bb0c-fbf8abef0d59/task-106 priority=MESSAGE_PRIORITY_HIGH content=Check progress",
+                false,
+                true
+            ),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] sender=e70d8406-c612-4f10-bb0c-fbf8abef0d59/task-106 content=Timer: 5m elapsed",
+                false,
+                false
+            ),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] timestamp=2026-12-27T19:28:20Z sender=5b9f05a8-df48-4f60-be51-4198c7a9a281 priority=MESSAGE_PRIORITY_HIGH content=review complete\nMonitor event note",
+                false,
+                false
+            ),
+            "subagent_message"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "<SYSTEM_MESSAGE>\nStop hook blocked termination: missing Open items:\n</SYSTEM_MESSAGE>",
+                false,
+                false
+            ),
+            "wake_up_hook"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] sender=5b9f05a8-df48-4f60-be51-4198c7a9a281 content=initial subagent prompt",
+                true,
+                false
+            ),
+            "first_prompt"
+        );
+        assert_eq!(
+            classify_system_message_trigger(
+                "[Message] sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] server restarted",
+                false,
+                false
+            ),
+            "system_message"
         );
 
         let mut st = StepStat::default();
