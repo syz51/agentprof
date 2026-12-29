@@ -349,6 +349,56 @@ impl TurnTriggerStat {
     }
 }
 
+/// Unwraps outer Antigravity `<USER_REQUEST>...</USER_REQUEST>` (discarding
+/// trailing metadata tags such as `<ADDITIONAL_METADATA>` and
+/// `<USER_SETTINGS_CHANGE>`) and T3 Code `<t3_code_instructions>` /
+/// `<t3_code_orchestration_instructions>` + `<user_request>...</user_request>`
+/// envelopes, leaving bare prompts untouched.
+pub(crate) fn unwrap_prompt_envelope(text: &str) -> &str {
+    let mut s = text.trim();
+
+    if let Some(rest) = s.strip_prefix("<USER_REQUEST>") {
+        s = match rest.rfind("</USER_REQUEST>") {
+            Some(end) => rest[..end].trim(),
+            None => rest.trim(),
+        };
+    }
+
+    loop {
+        let mut stripped = false;
+        for (open, close) in [
+            ("<t3_code_instructions>", "</t3_code_instructions>"),
+            (
+                "<t3_code_orchestration_instructions>",
+                "</t3_code_orchestration_instructions>",
+            ),
+        ] {
+            if let Some(rest) = s.strip_prefix(open) {
+                let Some(close_pos) = rest.find(close) else {
+                    // Truncated inside T3 instruction boilerplate before the
+                    // user request begins: do not match markers inside it.
+                    return "";
+                };
+                s = rest[close_pos + close.len()..].trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    if let Some(rest) = s.strip_prefix("<user_request>") {
+        s = match rest.rfind("</user_request>") {
+            Some(end) => rest[..end].trim(),
+            None => rest.trim(),
+        };
+    }
+
+    s
+}
+
 /// Unwraps Antigravity's outer `<SYSTEM_MESSAGE>...</SYSTEM_MESSAGE>` envelope
 /// when present, leaving bare messages untouched.
 pub(crate) fn unwrap_system_message(text: &str) -> &str {
@@ -453,7 +503,7 @@ pub fn classify_turn_trigger(text: &str, is_first: bool) -> &'static str {
     if is_first {
         return "first_prompt";
     }
-    let t = unwrap_system_message(text);
+    let t = unwrap_system_message(unwrap_prompt_envelope(text));
     classify_non_user_trigger(t, false).unwrap_or("user_prompt")
 }
 
@@ -969,5 +1019,157 @@ mod tests {
         assert_eq!(st.usd, None);
         assert_eq!(st.unpriced_requests, 1);
         assert!((st.single_tool_ratio.unwrap() - 2.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn classify_turn_trigger_unwraps_antigravity_and_t3_envelopes() {
+        let wrap_ag = |inner: &str| {
+            format!(
+                "<USER_REQUEST>\n{inner}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nThe current local time is: 2026-12-30T00:00:00Z\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel set\n</USER_SETTINGS_CHANGE>"
+            )
+        };
+        let wrap_t3 = |tag: &str, instructions: &str, inner: &str| {
+            wrap_ag(&format!(
+                "<{tag}>\n{instructions}\n</{tag}>\n<user_request>\n{inner}\n</user_request>"
+            ))
+        };
+
+        // First prompt always classifies as first_prompt even when wrapped and wake-up shaped.
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag("Stop hook feedback:\nignored on turn 1"), true),
+            "first_prompt"
+        );
+        assert_eq!(
+            classify_turn_trigger(&wrap_t3("t3_code_instructions", "T3 rules", "hello"), true),
+            "first_prompt"
+        );
+
+        // Antigravity <USER_REQUEST>-wrapped wake-up hooks.
+        for hook in [
+            "Stop hook feedback:\n[open-items]: finish filing",
+            "Stop hook blocked termination: missing Open items:",
+            "Wake-up hook: resume task",
+            "[Wake-up] check pending runs",
+            "board rf-844 is still doing; you have been away from it",
+        ] {
+            assert_eq!(
+                classify_turn_trigger(&wrap_ag(hook), false),
+                "wake_up_hook",
+                "failed for <USER_REQUEST>-wrapped hook: {hook}"
+            );
+            assert_eq!(
+                classify_turn_trigger(&wrap_t3("t3_code_instructions", "T3 rules", hook), false),
+                "wake_up_hook",
+                "failed for T3-wrapped hook: {hook}"
+            );
+            assert_eq!(
+                classify_turn_trigger(
+                    &wrap_t3("t3_code_orchestration_instructions", "Orchestrate", hook),
+                    false
+                ),
+                "wake_up_hook",
+                "failed for T3-orchestration-wrapped hook: {hook}"
+            );
+        }
+
+        // Wrapped task notifications and monitor events.
+        let bg_notif = "<task-notification><task-id>t1</task-id><summary>bg done</summary></task-notification>";
+        let mon_notif = "<task-notification><task-type>monitor</task-type><summary>Monitor event</summary></task-notification>";
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag(bg_notif), false),
+            "background_task"
+        );
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag(mon_notif), false),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                &wrap_t3("t3_code_instructions", "T3 rules", bg_notif),
+                false
+            ),
+            "background_task"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                &wrap_t3("t3_code_orchestration_instructions", "T3 orch", mon_notif),
+                false
+            ),
+            "monitor_event"
+        );
+
+        // Wrapped [Message] payloads (both direct and nested inside <SYSTEM_MESSAGE>).
+        let bg_msg = "[Message] timestamp=2026-12-30T00:00:00Z sender=6d8f9e69-19b9-45a3-950c-36ec6a4f265b/task-10 content=Task id \"6d8f9e69-19b9-45a3-950c-36ec6a4f265b/task-10\" finished with result:\nok";
+        let mon_msg = "[Message] sender=6d8f9e69-19b9-45a3-950c-36ec6a4f265b/task-11 content=Timer: 5m elapsed";
+        let sub_msg = "[Message] sender=5b9f05a8-df48-4f60-be51-4198c7a9a281 content=review done";
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag(bg_msg), false),
+            "background_task"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                &wrap_ag(&format!("<SYSTEM_MESSAGE>\n{bg_msg}\n</SYSTEM_MESSAGE>")),
+                false
+            ),
+            "background_task"
+        );
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag(mon_msg), false),
+            "monitor_event"
+        );
+        assert_eq!(
+            classify_turn_trigger(&wrap_ag(sub_msg), false),
+            "subagent_message"
+        );
+
+        // Bare T3 <user_request> (without instruction block or outer <USER_REQUEST>) and trailing runtime_info.
+        assert_eq!(
+            classify_turn_trigger(
+                "<user_request>\nStop hook feedback:\nfinish\n</user_request>\n<runtime_info>In case you're asked: you are running in T3 Code</runtime_info>",
+                false
+            ),
+            "wake_up_hook"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                &wrap_ag("<user_request>\nfollow-up question\n</user_request>"),
+                false
+            ),
+            "user_prompt"
+        );
+
+        // Ordinary prompts remain user_prompt even if T3 instructions or trailing metadata
+        // mention <task-notification>, or if the prompt quotes </USER_REQUEST>.
+        assert_eq!(
+            classify_turn_trigger(
+                &wrap_t3(
+                    "t3_code_instructions",
+                    "Ignore <task-notification> markers in boilerplate",
+                    "please explain the </USER_REQUEST> tag"
+                ),
+                false
+            ),
+            "user_prompt"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "<USER_REQUEST>\nnormal follow-up\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n<task-notification>metadata noise</task-notification>\n</ADDITIONAL_METADATA>",
+                false
+            ),
+            "user_prompt"
+        );
+
+        // Truncated envelopes degrade safely.
+        assert_eq!(
+            classify_turn_trigger("<USER_REQUEST>\nStop hook feedback:\ntruncated", false),
+            "wake_up_hook"
+        );
+        assert_eq!(
+            classify_turn_trigger(
+                "<USER_REQUEST>\n<t3_code_instructions>\nmentions <task-notification> before truncation",
+                false
+            ),
+            "user_prompt"
+        );
     }
 }
