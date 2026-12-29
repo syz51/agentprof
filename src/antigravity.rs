@@ -3948,4 +3948,140 @@ Output:
         assert_eq!(s.turns_by_trigger["first_prompt"].requests, 2);
         assert_eq!(s.turns_by_trigger["first_prompt"].tokens.input, 1600);
     }
+
+    #[test]
+    fn antigravity_wrapped_user_request_and_t3_turn_triggers() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        let conv = "aaaa1111-2222-3333-4444-555566667777";
+
+        let user_rec = |idx: u64, ts: &str, content: &str| {
+            serde_json::json!({
+                "step_index": idx,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": ts,
+                "content": content,
+            })
+            .to_string()
+        };
+        let resp_rec = |idx: u64, ts: &str, input: u64, cache_read: u64, output: u64| {
+            serde_json::json!({
+                "step_index": idx,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": ts,
+                "model": "gemini-4-neon-high",
+                "input_tokens": input,
+                "cache_read_tokens": cache_read,
+                "output_tokens": output,
+                "tool_calls": [],
+            })
+            .to_string()
+        };
+
+        let tr = [
+            // Turn 1: T3-wrapped first prompt -> first_prompt
+            user_rec(
+                0,
+                "2026-12-30T01:00:00Z",
+                "<USER_REQUEST>\n<t3_code_instructions>\nT3 rules\n</t3_code_instructions>\n<user_request>\nstart task\n</user_request>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+            ),
+            resp_rec(1, "2026-12-30T01:00:05Z", 1000, 0, 100),
+            // Turn 2: Antigravity <USER_REQUEST>-wrapped Stop hook feedback -> wake_up_hook
+            user_rec(
+                2,
+                "2026-12-30T01:01:00Z",
+                "<USER_REQUEST>\nStop hook feedback:\n[open-items]: finish filing\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nModel set\n</USER_SETTINGS_CHANGE>",
+            ),
+            resp_rec(3, "2026-12-30T01:01:04Z", 500, 1000, 50),
+            // Turn 3: T3 orchestration-wrapped <task-notification> -> background_task
+            user_rec(
+                4,
+                "2026-12-30T01:02:00Z",
+                "<USER_REQUEST>\n<t3_code_orchestration_instructions>\nOrch rules\n</t3_code_orchestration_instructions>\n<user_request>\n<task-notification><task-id>t1</task-id><summary>bg done</summary></task-notification>\n</user_request>\n</USER_REQUEST>",
+            ),
+            resp_rec(5, "2026-12-30T01:02:06Z", 700, 1500, 70),
+            // Turn 4: T3 <user_request>-wrapped [Message] timer -> monitor_event
+            user_rec(
+                6,
+                "2026-12-30T01:03:00Z",
+                &format!(
+                    "<USER_REQUEST>\n<user_request>\n[Message] sender={conv}/task-2 content=Timer: 5m elapsed\n</user_request>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>"
+                ),
+            ),
+            resp_rec(7, "2026-12-30T01:03:05Z", 600, 2000, 60),
+            // Turn 5: T3-wrapped ordinary follow-up (with <task-notification> in instructions boilerplate) -> user_prompt
+            user_rec(
+                8,
+                "2026-12-30T01:04:00Z",
+                "<USER_REQUEST>\n<t3_code_instructions>\nDocs mention <task-notification> tags\n</t3_code_instructions>\n<user_request>\nlooks good, please ship it\n</user_request>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+            ),
+            resp_rec(9, "2026-12-30T01:04:03Z", 400, 2500, 40),
+            // Turn 6: <USER_REQUEST>-wrapped <SYSTEM_MESSAGE> wake-up hook -> wake_up_hook
+            user_rec(
+                10,
+                "2026-12-30T01:05:00Z",
+                "<USER_REQUEST>\n<SYSTEM_MESSAGE>\nStop hook blocked termination: missing Open items:\n</SYSTEM_MESSAGE>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+            ),
+            resp_rec(11, "2026-12-30T01:05:02Z", 300, 3000, 30),
+        ]
+        .join("\n");
+
+        let p = parse_transcript(
+            conv,
+            Path::new("/tmp/ag-wrapped-triggers.jsonl"),
+            &tr,
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let s = &p.session;
+
+        assert_eq!(s.turns, Some(6));
+        assert_eq!(s.open_turns, 0);
+
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.input, 1000);
+
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].turns, 2);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].requests, 2);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].tokens.input, 800);
+
+        assert_eq!(s.turns_by_trigger["background_task"].turns, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].requests, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].tokens.input, 700);
+
+        assert_eq!(s.turns_by_trigger["monitor_event"].turns, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].requests, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].tokens.input, 600);
+
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].requests, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].tokens.input, 400);
+
+        // Exact partition of turns, requests, tokens, and cost against session totals.
+        let total = s.total.as_ref().unwrap();
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        let trig_reqs: u64 = s.turns_by_trigger.values().map(|v| v.requests).sum();
+        let trig_input: u64 = s.turns_by_trigger.values().map(|v| v.tokens.input).sum();
+        let trig_cache: u64 = s
+            .turns_by_trigger
+            .values()
+            .map(|v| v.tokens.cache_read)
+            .sum();
+        let trig_output: u64 = s.turns_by_trigger.values().map(|v| v.tokens.output).sum();
+        let trig_usd: f64 = s.turns_by_trigger.values().map(|v| v.priced_usd).sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
+        assert_eq!(trig_reqs, total.requests);
+        assert_eq!(trig_input, total.tokens.input);
+        assert_eq!(trig_cache, total.tokens.cache_read);
+        assert_eq!(trig_output, total.tokens.output);
+        assert!((trig_usd - s.cost.priced_usd).abs() < 1e-12);
+    }
 }
