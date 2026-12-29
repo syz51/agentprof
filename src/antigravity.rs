@@ -1937,6 +1937,35 @@ pub fn peek_acp_meta_file(path: &Path) -> std::io::Result<AcpMeta> {
     Ok(meta)
 }
 
+fn acp_prompt_text(params: Option<&Value>) -> String {
+    let Some(prompt) = params.and_then(|v| v.get("prompt")) else {
+        return String::new();
+    };
+    match prompt {
+        Value::String(s) => s.clone(),
+        Value::Array(items) => {
+            let mut parts = Vec::new();
+            for item in items {
+                if let Some(s) = item.as_str() {
+                    if !s.is_empty() {
+                        parts.push(s);
+                    }
+                    continue;
+                }
+                let ty = item.get("type").and_then(|v| v.as_str());
+                if matches!(ty, None | Some("text"))
+                    && let Some(t) = item.get("text").and_then(|v| v.as_str())
+                    && !t.is_empty()
+                {
+                    parts.push(t);
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
 fn acp_update_output_text(u: &Value) -> String {
     if let Some(items) = u.get("content").and_then(|v| v.as_array()) {
         let mut parts = Vec::new();
@@ -2034,7 +2063,8 @@ pub fn parse_acp_transcripts(
         tr.evidence = display_path(seg_path);
         let mut turn_start: Option<i64> = None;
         let mut last_ts: Option<i64> = None;
-        let mut prompt_ids: HashSet<String> = HashSet::new();
+        let mut prompt_triggers: HashMap<String, &'static str> = HashMap::new();
+        let mut current_trigger: Option<&'static str> = None;
         let mut pending_calls: HashMap<String, PendingCall> = HashMap::new();
         let mut completed_calls: HashSet<String> = HashSet::new();
 
@@ -2114,9 +2144,16 @@ pub fn parse_acp_transcripts(
                     }
                     turn_start = ts;
                     last_ts = None;
+                    let prompt_text = acp_prompt_text(p.params.as_ref());
+                    let trig = classify_turn_trigger(&prompt_text, turns == 0);
+                    s.turns_by_trigger
+                        .entry(trig.to_string())
+                        .or_default()
+                        .add_turn();
+                    current_trigger = Some(trig);
                     turns += 1;
                     if let Some(req_id) = p.id.as_ref().and_then(json_id_key) {
-                        prompt_ids.insert(req_id);
+                        prompt_triggers.insert(req_id, trig);
                     }
                 }
                 ("agent", Some("session/update")) => {
@@ -2398,11 +2435,16 @@ pub fn parse_acp_transcripts(
                             }
                         }
                         let req_key = p.id.as_ref().and_then(json_id_key);
-                        let is_prompt_res =
-                            req_key.as_deref().is_some_and(|k| prompt_ids.remove(k))
-                                || res.get("stopReason").is_some()
-                                || res.get("usage").is_some();
+                        let matched_trigger =
+                            req_key.as_deref().and_then(|k| prompt_triggers.remove(k));
+                        let is_prompt_res = matched_trigger.is_some()
+                            || res.get("stopReason").is_some()
+                            || res.get("usage").is_some();
                         if is_prompt_res {
+                            let trig = matched_trigger.or(current_trigger).unwrap_or("unknown");
+                            if matched_trigger.is_none() || prompt_triggers.is_empty() {
+                                current_trigger = None;
+                            }
                             if let Some(t) = ts {
                                 last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                                 tr.times.push(t);
@@ -2437,7 +2479,7 @@ pub fn parse_acp_transcripts(
                                         ..Tokens::default()
                                     };
                                     let m = model.as_deref().unwrap_or("unknown");
-                                    record_acp_turn_usage(
+                                    let cost = record_acp_turn_usage(
                                         &mut s,
                                         &mut total,
                                         m,
@@ -2446,6 +2488,10 @@ pub fn parse_acp_transcripts(
                                         ts,
                                         cx,
                                     );
+                                    s.turns_by_trigger
+                                        .entry(trig.to_string())
+                                        .or_default()
+                                        .add_request(&tokens, cost);
                                     has_requests = true;
                                 }
                             }
@@ -2471,8 +2517,11 @@ pub fn parse_acp_transcripts(
                             *s.rate_limits.limit_types.entry(rl).or_default() += 1;
                         }
                         if let Some(req_key) = p.id.as_ref().and_then(json_id_key)
-                            && prompt_ids.remove(&req_key)
+                            && prompt_triggers.remove(&req_key).is_some()
                         {
+                            if prompt_triggers.is_empty() {
+                                current_trigger = None;
+                            }
                             if let Some(t) = ts {
                                 last_ts = Some(last_ts.map_or(t, |cur| cur.max(t)));
                             }
@@ -2545,7 +2594,7 @@ fn record_acp_turn_usage(
     tokens: &Tokens,
     ts: Option<i64>,
     cx: &Ctx,
-) {
+) -> Option<RequestCost> {
     if let Some(w) = cx.pricing.model(model).and_then(|m| m.context_window) {
         s.context_window = Some(s.context_window.map_or(w, |c| c.max(w)));
     }
@@ -2566,6 +2615,7 @@ fn record_acp_turn_usage(
         .map(|t| day(t, cx.tz))
         .unwrap_or_else(|| "unknown".into());
     s.by_day.entry(d).or_default().add_request(tokens, cost);
+    cost
 }
 
 /// Reconstructs an Antigravity session from T3's
@@ -3386,6 +3436,12 @@ mod tests {
         assert_eq!(tot.tokens.cache_read, 1_500_000);
         assert_eq!(tot.tokens.output, 500);
         assert_eq!(tot.tokens.reasoning, 200);
+        assert_eq!(p.session.turns_by_trigger.len(), 1);
+        let fp = &p.session.turns_by_trigger["first_prompt"];
+        assert_eq!(fp.turns, 1);
+        assert_eq!(fp.requests, 1);
+        assert_eq!(fp.tokens, tot.tokens);
+        assert!((fp.priced_usd - p.session.cost.priced_usd).abs() < 1e-12);
         assert!(p.session.by_effort.contains_key("high"));
         assert_eq!(p.session.tools["run_command"].calls, 1);
         assert_eq!(p.session.tools["run_command"].results, 1);
@@ -4083,5 +4139,335 @@ Output:
         assert_eq!(trig_cache, total.tokens.cache_read);
         assert_eq!(trig_output, total.tokens.output);
         assert!((trig_usd - s.cost.priced_usd).abs() < 1e-12);
+    }
+
+    #[test]
+    fn acp_turns_by_trigger_classification_and_partition_invariants() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+        let mut stats = Stats::default();
+        let sid = "acp-triggers-1111-2222-3333-444444444444";
+
+        let prompt_rec = |at: &str, id: Option<u64>, prompt: serde_json::Value, run_id: &str| {
+            let mut payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/prompt",
+                "params": {
+                    "prompt": prompt,
+                    "sessionId": sid,
+                }
+            });
+            if let Some(i) = id {
+                payload["id"] = serde_json::json!(i);
+            }
+            serde_json::json!({
+                "at": at,
+                "dir": "client",
+                "payload": payload,
+                "run_id": run_id,
+                "session_id": sid,
+            })
+            .to_string()
+        };
+
+        let result_rec = |at: &str,
+                          id: Option<u64>,
+                          inp: u64,
+                          cr: u64,
+                          cw: u64,
+                          out: u64,
+                          thought: u64,
+                          run_id: &str| {
+            let mut payload = serde_json::json!({
+                "jsonrpc": "2.0",
+                "result": {
+                    "stopReason": "end_turn",
+                    "usage": {
+                        "inputTokens": inp,
+                        "cachedReadTokens": cr,
+                        "cachedWriteTokens": cw,
+                        "outputTokens": out,
+                        "thoughtTokens": thought,
+                        "totalTokens": inp + cr + cw + out,
+                    }
+                }
+            });
+            if let Some(i) = id {
+                payload["id"] = serde_json::json!(i);
+            }
+            serde_json::json!({
+                "at": at,
+                "dir": "agent",
+                "payload": payload,
+                "run_id": run_id,
+                "session_id": sid,
+            })
+            .to_string()
+        };
+
+        // Segment 1: multi-turn session covering block array, plain string, non-text block,
+        // id-less fallback, RPC error (0 requests), and unpriced cachedWriteTokens.
+        let seg1 = [
+            serde_json::json!({
+                "at": "2026-12-29T10:00:00Z",
+                "dir": "client",
+                "payload": {
+                    "id": 1,
+                    "jsonrpc": "2.0",
+                    "method": "session/new",
+                    "params": {"cwd": "/work/proj", "model": "gemini-4-neon"}
+                },
+                "run_id": "run-1",
+                "session_id": sid,
+            })
+            .to_string(),
+            // Turn 1: array of text blocks (even with wake-up text, turn 1 is first_prompt)
+            prompt_rec(
+                "2026-12-29T10:00:01Z",
+                Some(2),
+                serde_json::json!([{"type": "text", "text": "Stop hook feedback:\nignored on turn 1"}]),
+                "run-1",
+            ),
+            result_rec(
+                "2026-12-29T10:00:05Z",
+                Some(2),
+                2000,
+                10000,
+                0,
+                500,
+                100,
+                "run-1",
+            ),
+            // Turn 2: ordinary follow-up as text block array -> user_prompt
+            prompt_rec(
+                "2026-12-29T10:01:00Z",
+                Some(3),
+                serde_json::json!([{"type": "text", "text": "please check the failing test"}]),
+                "run-1",
+            ),
+            result_rec(
+                "2026-12-29T10:01:04Z",
+                Some(3),
+                1200,
+                12000,
+                0,
+                300,
+                50,
+                "run-1",
+            ),
+            // Turn 3: plain string prompt -> wake_up_hook
+            prompt_rec(
+                "2026-12-29T10:02:00Z",
+                Some(4),
+                serde_json::json!("Stop hook feedback:\n[open-items]: finish filing"),
+                "run-1",
+            ),
+            result_rec(
+                "2026-12-29T10:02:03Z",
+                Some(4),
+                800,
+                14000,
+                0,
+                200,
+                40,
+                "run-1",
+            ),
+            // Turn 4: non-text block + text block, NO JSON-RPC id (tests current_trigger fallback) -> background_task
+            prompt_rec(
+                "2026-12-29T10:03:00Z",
+                None,
+                serde_json::json!([
+                    {"type": "image", "data": "base64"},
+                    {"type": "text", "text": "<task-notification><task-id>t1</task-id><summary>bg done</summary></task-notification>"}
+                ]),
+                "run-1",
+            ),
+            result_rec(
+                "2026-12-29T10:03:05Z",
+                None,
+                1500,
+                15000,
+                0,
+                250,
+                60,
+                "run-1",
+            ),
+            // Turn 5: wrapped monitor task-notification -> monitor_event
+            prompt_rec(
+                "2026-12-29T10:04:00Z",
+                Some(5),
+                serde_json::json!([
+                    {"type": "text", "text": "<USER_REQUEST>\n<task-notification><task-type>monitor</task-type><summary>Monitor event fired</summary></task-notification>\n</USER_REQUEST>"}
+                ]),
+                "run-1",
+            ),
+            result_rec(
+                "2026-12-29T10:04:04Z",
+                Some(5),
+                600,
+                16000,
+                0,
+                150,
+                20,
+                "run-1",
+            ),
+            // Turn 6: wake_up_hook that fails with RPC error (no usage; turns += 1, requests += 0)
+            prompt_rec(
+                "2026-12-29T10:05:00Z",
+                Some(6),
+                serde_json::json!([{"type": "text", "text": "Stop hook blocked termination: missing Open items:"}]),
+                "run-1",
+            ),
+            serde_json::json!({
+                "at": "2026-12-29T10:05:01Z",
+                "dir": "agent",
+                "payload": {
+                    "id": 6,
+                    "jsonrpc": "2.0",
+                    "error": {"code": -32000, "message": "internal error"}
+                },
+                "run_id": "run-1",
+                "session_id": sid,
+            })
+            .to_string(),
+        ]
+        .join("\n");
+
+        // Segment 2 (resumed via session/load): first prompt in segment 2 is NOT first_prompt,
+        // and carries non-zero cachedWriteTokens (unpriced) to verify usd/unpriced_requests partition.
+        let seg2 = [
+            serde_json::json!({
+                "at": "2026-12-29T10:10:00Z",
+                "dir": "client",
+                "payload": {
+                    "id": 1,
+                    "jsonrpc": "2.0",
+                    "method": "session/load",
+                    "params": {"cwd": "/work/proj", "sessionId": sid}
+                },
+                "run_id": "run-2",
+                "session_id": sid,
+            })
+            .to_string(),
+            prompt_rec(
+                "2026-12-29T10:10:01Z",
+                Some(2),
+                serde_json::json!([{"type": "text", "text": "continue with final check"}]),
+                "run-2",
+            ),
+            result_rec(
+                "2026-12-29T10:10:06Z",
+                Some(2),
+                900,
+                5000,
+                400,
+                100,
+                30,
+                "run-2",
+            ),
+        ]
+        .join("\n");
+
+        let p = parse_acp_transcripts(
+            sid,
+            &[
+                (Path::new("/tmp/acp-seg1.jsonl"), &seg1),
+                (Path::new("/tmp/acp-seg2.jsonl"), &seg2),
+            ],
+            base_meta(),
+            &cx,
+            &mut stats,
+        );
+        let s = &p.session;
+        let total = s.total.as_ref().unwrap();
+
+        assert_eq!(s.turns, Some(7));
+        assert_eq!(total.requests, 6);
+
+        let fp = &s.turns_by_trigger["first_prompt"];
+        assert_eq!(fp.turns, 1);
+        assert_eq!(fp.requests, 1);
+        assert_eq!(fp.tokens.input, 2000);
+        assert_eq!(fp.tokens.cache_read, 10000);
+        assert_eq!(fp.tokens.output, 500);
+        assert_eq!(fp.tokens.reasoning, 100);
+        let expect_fp_usd = (2000.0 * 3.00 + 10_000.0 * 0.15 + 500.0 * 15.00) / 1e6;
+        assert!((fp.usd.unwrap() - expect_fp_usd).abs() < 1e-12);
+        assert!((fp.priced_usd - expect_fp_usd).abs() < 1e-12);
+        assert_eq!(fp.unpriced_requests, 0);
+
+        let up = &s.turns_by_trigger["user_prompt"];
+        assert_eq!(up.turns, 2);
+        assert_eq!(up.requests, 2);
+        assert_eq!(up.tokens.input, 1200 + 900);
+        assert_eq!(up.tokens.cache_read, 12000 + 5000);
+        assert_eq!(up.tokens.cache_write_unknown, 400);
+        assert_eq!(up.tokens.output, 300 + 100);
+        assert_eq!(up.tokens.reasoning, 50 + 30);
+        let expect_up_priced = (1200.0 * 3.00 + 12_000.0 * 0.15 + 300.0 * 15.00) / 1e6;
+        assert_eq!(up.usd, None);
+        assert_eq!(up.unpriced_requests, 1);
+        assert!((up.priced_usd - expect_up_priced).abs() < 1e-12);
+
+        let wh = &s.turns_by_trigger["wake_up_hook"];
+        assert_eq!(wh.turns, 2);
+        assert_eq!(wh.requests, 1);
+        assert_eq!(wh.tokens.input, 800);
+        assert_eq!(wh.tokens.cache_read, 14000);
+        assert_eq!(wh.tokens.output, 200);
+        assert!(wh.usd.unwrap() > 0.0);
+
+        let bg = &s.turns_by_trigger["background_task"];
+        assert_eq!(bg.turns, 1);
+        assert_eq!(bg.requests, 1);
+        assert_eq!(bg.tokens.input, 1500);
+        assert_eq!(bg.tokens.cache_read, 15000);
+        assert_eq!(bg.tokens.output, 250);
+        assert!(bg.usd.unwrap() > 0.0);
+
+        let mon = &s.turns_by_trigger["monitor_event"];
+        assert_eq!(mon.turns, 1);
+        assert_eq!(mon.requests, 1);
+        assert_eq!(mon.tokens.input, 600);
+        assert_eq!(mon.tokens.cache_read, 16000);
+        assert_eq!(mon.tokens.output, 150);
+        assert!(mon.usd.unwrap() > 0.0);
+
+        // Exact partition invariants against session totals and cost.
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        let trig_reqs: u64 = s.turns_by_trigger.values().map(|v| v.requests).sum();
+        let trig_input: u64 = s.turns_by_trigger.values().map(|v| v.tokens.input).sum();
+        let trig_cw: u64 = s
+            .turns_by_trigger
+            .values()
+            .map(|v| v.tokens.cache_write_unknown)
+            .sum();
+        let trig_cr: u64 = s
+            .turns_by_trigger
+            .values()
+            .map(|v| v.tokens.cache_read)
+            .sum();
+        let trig_output: u64 = s.turns_by_trigger.values().map(|v| v.tokens.output).sum();
+        let trig_reasoning: u64 = s
+            .turns_by_trigger
+            .values()
+            .map(|v| v.tokens.reasoning)
+            .sum();
+        let trig_usd: f64 = s.turns_by_trigger.values().map(|v| v.priced_usd).sum();
+        let trig_unpriced: u64 = s
+            .turns_by_trigger
+            .values()
+            .map(|v| v.unpriced_requests)
+            .sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
+        assert_eq!(trig_reqs, total.requests);
+        assert_eq!(trig_input, total.tokens.input);
+        assert_eq!(trig_cw, total.tokens.cache_write_unknown);
+        assert_eq!(trig_cr, total.tokens.cache_read);
+        assert_eq!(trig_output, total.tokens.output);
+        assert_eq!(trig_reasoning, total.tokens.reasoning);
+        assert!((trig_usd - s.cost.priced_usd).abs() < 1e-12);
+        assert_eq!(trig_unpriced, s.cost.unpriced_requests);
     }
 }
