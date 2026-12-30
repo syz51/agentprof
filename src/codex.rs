@@ -28,7 +28,9 @@ use serde_json::value::RawValue;
 
 use crate::detect::Trace;
 use crate::pricing::Pricing;
-use crate::session::{Acc, OpStat, Reads, Session, Spawn, Tokens, Transcript};
+use crate::session::{
+    Acc, OpStat, Reads, Session, Spawn, Tokens, Transcript, TurnTriggerStat, classify_turn_trigger,
+};
 use crate::util::{day, display_path, host_of, parse_ts, tilde};
 
 /// Opens a SQLite file read-only. `mode=ro` needs to create the `-shm` file
@@ -387,6 +389,13 @@ struct TurnEnd {
 }
 
 #[derive(Deserialize)]
+struct UserMessageEvent {
+    message: Option<String>,
+    text: Option<String>,
+    content: Option<Box<RawValue>>,
+}
+
+#[derive(Deserialize)]
 struct Settings {
     thread_settings: Option<SettingsInner>,
 }
@@ -415,6 +424,7 @@ struct Item {
     server: Option<String>,
     result: Option<Value>,
     action: Option<Action>,
+    content: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -455,10 +465,116 @@ struct Action {
 struct RespItem {
     #[serde(rename = "type")]
     kind: Option<String>,
+    role: Option<String>,
+    content: Option<Box<RawValue>>,
     name: Option<String>,
     namespace: Option<String>,
     call_id: Option<String>,
     output: Option<Box<RawValue>>,
+}
+
+struct ActiveTurn {
+    turn_index: u64,
+    trigger: Option<&'static str>,
+    acc: TurnTriggerStat,
+}
+
+fn is_prompt_envelope_or_trigger_tag(s: &str) -> bool {
+    s.starts_with("<task-notification>")
+        || s.starts_with("<USER_REQUEST>")
+        || s.starts_with("<user_request>")
+        || s.starts_with("<t3_code_instructions>")
+        || s.starts_with("<t3_code_orchestration_instructions>")
+        || s.starts_with("<SYSTEM_MESSAGE>")
+}
+
+/// Drops empty text and Codex bootstrap/injected system blocks (`# AGENTS.md`,
+/// `<environment_context>`, `<permissions instructions>`, `<turn_aborted>`, etc.)
+/// while keeping real prompts and recognized prompt/trigger envelopes.
+fn clean_user_block(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    if s.is_empty() || s.starts_with("# AGENTS.md") {
+        return None;
+    }
+    if s.starts_with('<') {
+        if !is_prompt_envelope_or_trigger_tag(s) {
+            return None;
+        }
+        let unwrapped =
+            crate::session::unwrap_system_message(crate::session::unwrap_prompt_envelope(s));
+        if unwrapped.is_empty() {
+            return None;
+        }
+    }
+    Some(s)
+}
+
+/// Extracts non-bootstrap user prompt text from a `content` JSON value
+/// (either a string or an array of `{type: "input_text" | "text", text}` blocks).
+fn user_message_text(raw: &RawValue) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Part {
+        #[serde(rename = "type")]
+        kind: Option<String>,
+        text: Option<String>,
+    }
+    let s = raw.get();
+    if s.starts_with('"') {
+        let text = serde_json::from_str::<String>(s).ok()?;
+        clean_user_block(&text).map(str::to_string)
+    } else if s.starts_with('[') {
+        let parts = serde_json::from_str::<Vec<Part>>(s).ok()?;
+        let texts: Vec<&str> = parts
+            .iter()
+            .filter(|p| matches!(p.kind.as_deref(), None | Some("input_text" | "text")))
+            .filter_map(|p| p.text.as_deref())
+            .filter_map(clean_user_block)
+            .collect();
+        (!texts.is_empty()).then(|| texts.join("\n"))
+    } else {
+        None
+    }
+}
+
+fn user_message_event_text(ev: &UserMessageEvent) -> Option<String> {
+    ev.message
+        .as_deref()
+        .and_then(clean_user_block)
+        .map(str::to_string)
+        .or_else(|| {
+            ev.text
+                .as_deref()
+                .and_then(clean_user_block)
+                .map(str::to_string)
+        })
+        .or_else(|| ev.content.as_deref().and_then(user_message_text))
+}
+
+fn record_user_prompt(
+    text: String,
+    active_turn: &mut Option<ActiveTurn>,
+    pending_prompt: &mut Option<String>,
+) {
+    if let Some(at) = active_turn.as_mut() {
+        if at.trigger.is_none() {
+            at.trigger = Some(classify_turn_trigger(&text, at.turn_index == 1));
+        }
+    } else {
+        *pending_prompt = Some(text);
+    }
+}
+
+fn flush_turn(s: &mut Session, active_turn: &mut Option<ActiveTurn>) {
+    if let Some(at) = active_turn.take() {
+        let trig = at.trigger.unwrap_or(if at.turn_index == 1 {
+            "first_prompt"
+        } else {
+            "unknown"
+        });
+        let entry = s.turns_by_trigger.entry(trig.to_string()).or_default();
+        entry.add_turn();
+        entry.merge(&at.acc);
+    }
 }
 
 /// Characters of text in a tool output (string, or array of text items),
@@ -642,6 +758,8 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
     let mut end: Option<i64> = None;
     let mut last_ts: Option<i64> = None;
     let mut turn_open: Option<i64> = None;
+    let mut active_turn: Option<ActiveTurn> = None;
+    let mut pending_prompt: Option<String> = None;
     let mut turns = 0u64;
     let mut turn_events = 0u64;
     let mut timed = 0u64;
@@ -671,6 +789,8 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
         if !tr.segments.is_empty() {
             // A turn or tool call left open when the previous segment ended
             // is not timed across the gap before the resume.
+            flush_turn(&mut s, &mut active_turn);
+            pending_prompt = None;
             if let (Some(st), Some(lt)) = (turn_open.take(), last_ts) {
                 open_turns += 1;
                 active += (lt - st).max(0);
@@ -930,6 +1050,14 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
                                 .map(|t| day(t, cx.tz))
                                 .unwrap_or_else(|| "unknown".into());
                             s.by_day.entry(dkey).or_default().add_request(&tokens, usd);
+                            if let Some(at) = active_turn.as_mut() {
+                                at.acc.add_request(&tokens, usd);
+                            } else {
+                                s.turns_by_trigger
+                                    .entry("unknown".into())
+                                    .or_default()
+                                    .add_request(&tokens, usd);
+                            }
                             s.max_prompt_tokens =
                                 Some(s.max_prompt_tokens.unwrap_or(0).max(prompt));
                             if let Some(w) = info.model_context_window
@@ -941,6 +1069,7 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
                         }
                         "task_started" => {
                             turn_events += 1;
+                            flush_turn(&mut s, &mut active_turn);
                             if let (Some(st), Some(lt)) = (turn_open, last_ts) {
                                 open_turns += 1;
                                 active += (lt - st).max(0);
@@ -949,9 +1078,18 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
                             }
                             turns += 1;
                             turn_open = ts;
+                            let trigger = pending_prompt
+                                .take()
+                                .map(|p| classify_turn_trigger(&p, turns == 1));
+                            active_turn = Some(ActiveTurn {
+                                turn_index: turns,
+                                trigger,
+                                acc: TurnTriggerStat::default(),
+                            });
                         }
                         "task_complete" | "turn_aborted" => {
                             turn_events += 1;
+                            flush_turn(&mut s, &mut active_turn);
                             if sub == "turn_aborted" {
                                 s.aborts += 1;
                             }
@@ -987,12 +1125,27 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
                                 tier = Some(t);
                             }
                         }
+                        "user_message" => {
+                            if let Ok(ev) = serde_json::from_str::<UserMessageEvent>(payload.get())
+                                && let Some(text) = user_message_event_text(&ev)
+                            {
+                                record_user_prompt(text, &mut active_turn, &mut pending_prompt);
+                            }
+                        }
                         "item_completed" => {
                             let Ok(ItemCompleted { item: Some(it) }) =
                                 serde_json::from_str(payload.get())
                             else {
                                 continue;
                             };
+                            if it.kind.as_deref() == Some("UserMessage") {
+                                if let Some(text) =
+                                    it.content.as_deref().and_then(user_message_text)
+                                {
+                                    record_user_prompt(text, &mut active_turn, &mut pending_prompt);
+                                }
+                                continue;
+                            }
                             item(&mut s, &mut tr, &mut arch, &th.cwd, it, ln);
                         }
                         _ => {}
@@ -1003,6 +1156,11 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
                         continue;
                     };
                     match ri.kind.as_deref() {
+                        Some("message") if ri.role.as_deref() == Some("user") => {
+                            if let Some(text) = ri.content.as_deref().and_then(user_message_text) {
+                                record_user_prompt(text, &mut active_turn, &mut pending_prompt);
+                            }
+                        }
                         Some("function_call" | "custom_tool_call" | "local_shell_call") => {
                             let name = match (&ri.namespace, &ri.name) {
                                 (Some(ns), Some(n)) => format!("{ns}.{n}"),
@@ -1052,6 +1210,7 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
             }
         }
     }
+    flush_turn(&mut s, &mut active_turn);
     if let Some(st) = turn_open {
         open_turns += 1;
         if let Some(lt) = last_ts {
@@ -1143,6 +1302,7 @@ pub fn parse(th: &Thread, segments: &[Rollout], cx: &Ctx) -> Parsed {
         s.by_model.clear();
         s.by_effort.clear();
         s.by_day.clear();
+        s.turns_by_trigger.clear();
         let why = match &damage {
             Some(d) => {
                 transcript.status = "damaged".into();
@@ -1928,5 +2088,428 @@ mod tests {
         }
         assert_eq!(tr.reads["a.rs"].reads, 3);
         assert_eq!(tr.reads["a.rs"].rereads, 1);
+    }
+
+    fn assert_trigger_partition(s: &Session) {
+        let total = s.total.as_ref().expect("session.total should be present");
+        let mut turns = 0u64;
+        let mut requests = 0u64;
+        let mut tokens = Tokens::default();
+        let mut priced_usd = 0.0f64;
+        let mut unpriced_requests = 0u64;
+        for st in s.turns_by_trigger.values() {
+            turns += st.turns;
+            requests += st.requests;
+            tokens.add(&st.tokens);
+            priced_usd += st.priced_usd;
+            unpriced_requests += st.unpriced_requests;
+            if st.unpriced_requests == 0 {
+                assert_eq!(st.usd, Some(st.priced_usd));
+            } else {
+                assert_eq!(st.usd, None);
+            }
+        }
+        assert_eq!(turns, s.turns.unwrap_or(0));
+        assert_eq!(requests, total.requests);
+        assert_eq!(tokens, total.tokens);
+        assert_eq!(unpriced_requests, total.unpriced_requests);
+        assert!(
+            (priced_usd - total.priced_usd).abs() < 1e-12,
+            "trigger priced_usd {priced_usd} != total.priced_usd {}",
+            total.priced_usd
+        );
+    }
+
+    fn resp_msg(ord: u64, ts: &str, role: &str, content: Value) -> String {
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "response_item",
+            "ordinal": ord,
+            "payload": {
+                "type": "message",
+                "role": role,
+                "content": content,
+            }
+        })
+        .to_string()
+    }
+
+    fn user_msg_event(ord: u64, ts: &str, message: &str) -> String {
+        serde_json::json!({
+            "timestamp": ts,
+            "type": "event_msg",
+            "ordinal": ord,
+            "payload": {
+                "type": "user_message",
+                "message": message,
+            }
+        })
+        .to_string()
+    }
+
+    fn task_started(ord: u64, ts: &str, turn_id: &str) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","ordinal":{ord},"payload":{{"type":"task_started","turn_id":"{turn_id}"}}}}"#
+        )
+    }
+
+    fn task_complete(ord: u64, ts: &str, turn_id: &str, dur_ms: i64) -> String {
+        format!(
+            r#"{{"timestamp":"{ts}","type":"event_msg","ordinal":{ord},"payload":{{"type":"task_complete","turn_id":"{turn_id}","duration_ms":{dur_ms}}}}}"#
+        )
+    }
+
+    #[test]
+    fn turns_by_trigger_classifies_codex_prompts_and_preserves_partition() {
+        let th = thread("tTrig", "vscode");
+        let b = rollout(&[
+            meta(0, "tTrig", ""),
+            // Injected bootstrap user messages before turn 1 must be skipped.
+            resp_msg(
+                1,
+                "2026-01-01T00:00:00Z",
+                "user",
+                serde_json::json!([
+                    {"type": "input_text", "text": "# AGENTS.md instructions for /work/proj\n\n<INSTRUCTIONS>rules</INSTRUCTIONS>"}
+                ]),
+            ),
+            resp_msg(
+                2,
+                "2026-01-01T00:00:00Z",
+                "user",
+                serde_json::json!([
+                    {"type": "input_text", "text": "<environment_context>\n  <cwd>/work/proj</cwd>\n</environment_context>"}
+                ]),
+            ),
+            // Non-user role messages must be ignored.
+            resp_msg(
+                3,
+                "2026-01-01T00:00:00Z",
+                "developer",
+                serde_json::json!("developer instructions"),
+            ),
+            // Turn 1: array content mixing a bootstrap block and real prompt -> first_prompt.
+            task_started(4, "2026-01-01T00:00:01Z", "u1"),
+            resp_msg(
+                5,
+                "2026-01-01T00:00:01Z",
+                "user",
+                serde_json::json!([
+                    {"type": "input_text", "text": "<permissions instructions>sandbox</permissions instructions>"},
+                    {"type": "input_text", "text": "Stop hook feedback:\nignored on turn 1 because turn 1 is always first_prompt"}
+                ]),
+            ),
+            tc(6, "2026-01-01T00:00:02Z", [1000, 0, 100, 20], [1000, 0, 100, 20]),
+            tc(7, "2026-01-01T00:00:03Z", [2200, 600, 150, 30], [1200, 600, 50, 10]),
+            resp_msg(
+                8,
+                "2026-01-01T00:00:03Z",
+                "assistant",
+                serde_json::json!([{"type": "output_text", "text": "done"}]),
+            ),
+            task_complete(9, "2026-01-01T00:00:04Z", "u1", 3000),
+            // Turn 2: injected bootstrap message after task_started, followed by string content -> user_prompt.
+            task_started(10, "2026-01-01T00:00:10Z", "u2"),
+            resp_msg(
+                11,
+                "2026-01-01T00:00:10Z",
+                "user",
+                serde_json::json!("<environment_context><cwd>/work/proj</cwd></environment_context>"),
+            ),
+            resp_msg(
+                12,
+                "2026-01-01T00:00:10Z",
+                "user",
+                serde_json::json!("Now add unit tests"),
+            ),
+            tc(13, "2026-01-01T00:00:11Z", [3200, 1000, 250, 40], [1000, 400, 100, 10]),
+            task_complete(14, "2026-01-01T00:00:12Z", "u2", 2000),
+            // Turn 3: event_msg user_message + duplicate response_item -> wake_up_hook (counted once).
+            task_started(15, "2026-01-01T00:00:20Z", "u3"),
+            user_msg_event(16, "2026-01-01T00:00:20Z", "Stop hook feedback:\n[open-items]: finish filing"),
+            resp_msg(
+                17,
+                "2026-01-01T00:00:20Z",
+                "user",
+                serde_json::json!([{"type": "input_text", "text": "different fallback text ignored"}]),
+            ),
+            tc(18, "2026-01-01T00:00:21Z", [4000, 1500, 300, 50], [800, 500, 50, 10]),
+            task_complete(19, "2026-01-01T00:00:22Z", "u3", 2000),
+            // Turn 4: <task-notification> must NOT be skipped as bootstrap -> background_task.
+            task_started(20, "2026-01-01T00:00:30Z", "u4"),
+            resp_msg(
+                21,
+                "2026-01-01T00:00:30Z",
+                "user",
+                serde_json::json!([
+                    {"type": "input_text", "text": "<task-notification><status>completed</status><summary>build finished</summary></task-notification>"}
+                ]),
+            ),
+            tc(22, "2026-01-01T00:00:31Z", [4600, 1800, 350, 55], [600, 300, 50, 5]),
+            task_complete(23, "2026-01-01T00:00:32Z", "u4", 2000),
+            // Turn 5: monitor <task-notification> -> monitor_event.
+            task_started(24, "2026-01-01T00:00:40Z", "u5"),
+            resp_msg(
+                25,
+                "2026-01-01T00:00:40Z",
+                "user",
+                serde_json::json!("<task-notification><task-type>monitor</task-type>Monitor event: done</task-notification>"),
+            ),
+            tc(26, "2026-01-01T00:00:41Z", [5000, 2000, 390, 60], [400, 200, 40, 5]),
+            task_complete(27, "2026-01-01T00:00:42Z", "u5", 2000),
+            // Turn 6: prompt before task_started with T3 envelope -> wake_up_hook (merges with turn 3).
+            resp_msg(
+                28,
+                "2026-01-01T00:00:49Z",
+                "user",
+                serde_json::json!("<t3_code_instructions>rules</t3_code_instructions>\n<user_request>Wake-up hook: run checks</user_request>"),
+            ),
+            task_started(29, "2026-01-01T00:00:50Z", "u6"),
+            tc(30, "2026-01-01T00:00:51Z", [5500, 2200, 440, 65], [500, 200, 50, 5]),
+            task_complete(31, "2026-01-01T00:00:52Z", "u6", 2000),
+            // Turn 7: prompt-less turn with only injected <turn_aborted> block -> unknown.
+            task_started(32, "2026-01-01T00:01:00Z", "u7"),
+            resp_msg(
+                33,
+                "2026-01-01T00:01:00Z",
+                "user",
+                serde_json::json!("<turn_aborted>The user interrupted the previous turn.</turn_aborted>"),
+            ),
+            tc(34, "2026-01-01T00:01:01Z", [6000, 2400, 490, 70], [500, 200, 50, 5]),
+            task_complete(35, "2026-01-01T00:01:02Z", "u7", 2000),
+            // Turn 8: item_completed UserMessage fallback -> user_prompt (merges with turn 2).
+            task_started(36, "2026-01-01T00:01:10Z", "u8"),
+            r#"{"timestamp":"2026-01-01T00:01:10Z","type":"event_msg","ordinal":37,"payload":{"type":"item_completed","item":{"type":"UserMessage","content":[{"type":"text","text":"One more question"}]}}}"#.into(),
+            task_complete(38, "2026-01-01T00:01:11Z", "u8", 1000),
+        ]);
+        let p = run(&th, &b);
+        let s = &p.session;
+        assert_eq!(s.turns, Some(8));
+        assert_eq!(s.turns_by_trigger.len(), 6);
+
+        let fp = &s.turns_by_trigger["first_prompt"];
+        assert_eq!((fp.turns, fp.requests), (1, 2));
+        assert_eq!(fp.tokens.input, 1600);
+        assert_eq!(fp.tokens.cache_read, 600);
+        assert_eq!(fp.tokens.output, 150);
+        assert_eq!(fp.tokens.reasoning, 30);
+
+        let up = &s.turns_by_trigger["user_prompt"];
+        assert_eq!((up.turns, up.requests), (2, 1));
+        assert_eq!(up.tokens.input, 600);
+        assert_eq!(up.tokens.cache_read, 400);
+        assert_eq!(up.tokens.output, 100);
+
+        let wh = &s.turns_by_trigger["wake_up_hook"];
+        assert_eq!((wh.turns, wh.requests), (2, 2));
+        assert_eq!(wh.tokens.input, 600);
+        assert_eq!(wh.tokens.cache_read, 700);
+        assert_eq!(wh.tokens.output, 100);
+
+        let bg = &s.turns_by_trigger["background_task"];
+        assert_eq!((bg.turns, bg.requests), (1, 1));
+        assert_eq!(bg.tokens.input, 300);
+        assert_eq!(bg.tokens.cache_read, 300);
+        assert_eq!(bg.tokens.output, 50);
+
+        let mon = &s.turns_by_trigger["monitor_event"];
+        assert_eq!((mon.turns, mon.requests), (1, 1));
+        assert_eq!(mon.tokens.input, 200);
+        assert_eq!(mon.tokens.cache_read, 200);
+        assert_eq!(mon.tokens.output, 40);
+
+        let unk = &s.turns_by_trigger["unknown"];
+        assert_eq!((unk.turns, unk.requests), (1, 1));
+        assert_eq!(unk.tokens.input, 300);
+        assert_eq!(unk.tokens.cache_read, 200);
+        assert_eq!(unk.tokens.output, 50);
+
+        assert_trigger_partition(s);
+    }
+
+    #[test]
+    fn turns_by_trigger_handles_pre_turn_requests_promptless_first_turn_and_unpriced_tier() {
+        let th = thread("tPre", "vscode");
+        let b = rollout(&[
+            meta(0, "tPre", ""),
+            // Pre-task_started token_count -> attributed to unknown with 0 turns.
+            tc(1, "2026-01-01T00:00:01Z", [500, 100, 50, 10], [500, 100, 50, 10]),
+            // Prompt-less turn 1 -> falls back to first_prompt.
+            task_started(2, "2026-01-01T00:00:02Z", "u1"),
+            tc(3, "2026-01-01T00:00:03Z", [1500, 300, 150, 20], [1000, 200, 100, 10]),
+            task_complete(4, "2026-01-01T00:00:04Z", "u1", 2000),
+            // Switch to unpriced service tier for turn 2, ended by turn_aborted.
+            r#"{"timestamp":"2026-01-01T00:00:05Z","type":"event_msg","ordinal":5,"payload":{"type":"thread_settings_applied","thread_settings":{"service_tier":"priority"}}}"#.into(),
+            task_started(6, "2026-01-01T00:00:06Z", "u2"),
+            resp_msg(7, "2026-01-01T00:00:06Z", "user", serde_json::json!("Follow-up")),
+            tc(8, "2026-01-01T00:00:07Z", [2500, 500, 250, 30], [1000, 200, 100, 10]),
+            r#"{"timestamp":"2026-01-01T00:00:08Z","type":"event_msg","ordinal":9,"payload":{"type":"turn_aborted","reason":"interrupted"}}"#.into(),
+        ]);
+        let p = run(&th, &b);
+        let s = &p.session;
+        assert_eq!(s.turns, Some(2));
+        assert_eq!(s.aborts, 1);
+
+        let unk = &s.turns_by_trigger["unknown"];
+        assert_eq!((unk.turns, unk.requests, unk.unpriced_requests), (0, 1, 0));
+        assert_eq!(unk.tokens.input, 400);
+        assert!(unk.usd.is_some());
+
+        let fp = &s.turns_by_trigger["first_prompt"];
+        assert_eq!((fp.turns, fp.requests, fp.unpriced_requests), (1, 1, 0));
+        assert_eq!(fp.tokens.input, 800);
+        assert!(fp.usd.is_some());
+
+        let up = &s.turns_by_trigger["user_prompt"];
+        assert_eq!((up.turns, up.requests, up.unpriced_requests), (1, 1, 1));
+        assert_eq!(up.usd, None);
+        assert_eq!(up.priced_usd, 0.0);
+
+        assert_trigger_partition(s);
+    }
+
+    #[test]
+    fn turns_by_trigger_cleared_on_incomplete_and_damaged_rollouts() {
+        let pr = Pricing::load(None).unwrap();
+
+        // 1. Incomplete rollout (earlier segment present with a turn, recorded newest missing).
+        let dir = tempfile::tempdir().unwrap();
+        let n1 = seg_name("2026-01-01T00-00-00", "tInc", None);
+        let b = rollout(&[
+            meta(0, "tInc", ""),
+            task_started(1, "2026-01-01T00:00:01Z", "u1"),
+            resp_msg(
+                2,
+                "2026-01-01T00:00:01Z",
+                "user",
+                serde_json::json!("Start"),
+            ),
+            tc(3, "2026-01-01T00:00:02Z", [100, 0, 10, 0], [100, 0, 10, 0]),
+            task_complete(4, "2026-01-01T00:00:03Z", "u1", 2000),
+        ]);
+        std::fs::write(dir.path().join(&n1), &b).unwrap();
+        let ix = Index::build(&[dir.path()]);
+        let mut th = thread("tInc", "vscode");
+        th.rollout_path = dir
+            .path()
+            .join(seg_name("2026-01-02T00-00-00", "tInc", Some("s2")))
+            .to_string_lossy()
+            .into();
+        let segs = ix.segments("tInc", resolve(&th.rollout_path, None));
+        let p = parse(&th, &segs, &cx(&pr));
+        assert_eq!(p.session.transcript.as_ref().unwrap().status, "incomplete");
+        assert!(p.session.total.is_none());
+        assert!(p.session.turns_by_trigger.is_empty());
+
+        // 2. Damaged rollout (truncated zstd with turns before truncation).
+        let mut lines = vec![
+            meta(0, "tDmg", ""),
+            task_started(1, "2026-01-01T00:00:01Z", "u1"),
+            resp_msg(
+                2,
+                "2026-01-01T00:00:01Z",
+                "user",
+                serde_json::json!("Start"),
+            ),
+        ];
+        for i in 1..200u64 {
+            lines.push(tc(
+                i + 2,
+                "2026-01-01T00:00:02Z",
+                [100 * i, 0, 10 * i, 0],
+                [100, 0, 10, 0],
+            ));
+        }
+        let z = zstd::encode_all(&rollout(&lines)[..], 3).unwrap();
+        let f = dir.path().join("damaged.jsonl.zst");
+        std::fs::write(&f, &z[..z.len() / 2]).unwrap();
+        let th_dmg = thread("tDmg", "vscode");
+        let p_dmg = parse(&th_dmg, &[Rollout::Zstd(f)], &cx(&pr));
+        assert_eq!(p_dmg.session.transcript.as_ref().unwrap().status, "damaged");
+        assert!(p_dmg.session.total.is_none());
+        assert!(p_dmg.session.turns_by_trigger.is_empty());
+    }
+
+    #[test]
+    fn turns_by_trigger_flushes_open_turn_at_segment_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = rollout(&[
+            meta(0, "tSeg", ""),
+            task_started(1, "2026-01-01T00:00:00Z", "u1"),
+            resp_msg(
+                2,
+                "2026-01-01T00:00:00Z",
+                "user",
+                serde_json::json!("Initial prompt"),
+            ),
+            tc(
+                3,
+                "2026-01-01T00:00:05Z",
+                [1000, 0, 100, 0],
+                [1000, 0, 100, 0],
+            ),
+        ]);
+        let s2 = rollout(&[
+            meta(4, "tSeg", ""),
+            // Pre-task_started resumed request in segment 2 -> unknown.
+            tc(
+                5,
+                "2026-01-02T00:00:01Z",
+                [1400, 0, 140, 0],
+                [400, 0, 40, 0],
+            ),
+            task_started(6, "2026-01-02T00:00:02Z", "u2"),
+            resp_msg(
+                7,
+                "2026-01-02T00:00:02Z",
+                "user",
+                serde_json::json!("Resumed follow-up"),
+            ),
+            tc(
+                8,
+                "2026-01-02T00:00:03Z",
+                [2000, 0, 200, 0],
+                [600, 0, 60, 0],
+            ),
+            task_complete(9, "2026-01-02T00:00:04Z", "u2", 2000),
+        ]);
+        let n1 = seg_name("2026-01-01T00-00-00", "tSeg", None);
+        let n2 = seg_name("2026-01-02T00-00-00", "tSeg", Some("s2"));
+        std::fs::write(dir.path().join(&n1), &s1).unwrap();
+        std::fs::write(dir.path().join(&n2), &s2).unwrap();
+
+        let mut th = thread("tSeg", "vscode");
+        th.rollout_path = dir.path().join(&n2).to_string_lossy().into();
+        let segs = Index::build(&[dir.path()]).segments("tSeg", resolve(&th.rollout_path, None));
+        let pr = Pricing::load(None).unwrap();
+        let p = parse(&th, &segs, &cx(&pr));
+        let s = &p.session;
+        assert_eq!(s.turns, Some(2));
+        assert_eq!(s.open_turns, 1);
+        assert_eq!(
+            (
+                s.turns_by_trigger["first_prompt"].turns,
+                s.turns_by_trigger["first_prompt"].requests,
+                s.turns_by_trigger["first_prompt"].tokens.input,
+            ),
+            (1, 1, 1000)
+        );
+        assert_eq!(
+            (
+                s.turns_by_trigger["unknown"].turns,
+                s.turns_by_trigger["unknown"].requests,
+                s.turns_by_trigger["unknown"].tokens.input,
+            ),
+            (0, 1, 400)
+        );
+        assert_eq!(
+            (
+                s.turns_by_trigger["user_prompt"].turns,
+                s.turns_by_trigger["user_prompt"].requests,
+                s.turns_by_trigger["user_prompt"].tokens.input,
+            ),
+            (1, 1, 600)
+        );
+        assert_trigger_partition(s);
     }
 }
