@@ -48,7 +48,7 @@ By default, `scan` reads `~/.config/agents/cockpit-paths.toml` (with optional ho
 ```yaml
 - name: Profile agent sessions
   run: |
-    version="0.9.0"
+    version="0.9.1"
     archive="agentprof-${version}-x86_64-unknown-linux-gnu.tar.gz"
     mkdir -p "$RUNNER_TEMP/agentprof"
     curl -fsSL -o "$RUNNER_TEMP/agentprof/${archive}" "https://github.com/syz51/agentprof/releases/download/v${version}/${archive}"
