@@ -420,6 +420,7 @@ pub fn load(
         let run_rows: Vec<(String, Option<String>, Option<String>)> = runs_st
             .query_map([&row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()?;
+        let mut bad_run_payloads = 0u64;
         for (status, payload, run_provider) in run_rows {
             runs += 1;
             *info.runs_by_status.entry(status.clone()).or_default() += 1;
@@ -429,9 +430,16 @@ pub fn load(
                 .or_default()
                 .entry(status.clone())
                 .or_default() += 1;
-            let p: RunPayload = payload
-                .and_then(|p| serde_json::from_str(&p).ok())
-                .unwrap_or_default();
+            let p: RunPayload = match payload.as_deref() {
+                None | Some("") => RunPayload::default(),
+                Some(raw) => match serde_json::from_str(raw) {
+                    Ok(parsed) => parsed,
+                    Err(_) => {
+                        bad_run_payloads += 1;
+                        RunPayload::default()
+                    }
+                },
+            };
             let model = p
                 .model_selection
                 .as_ref()
@@ -476,6 +484,11 @@ pub fn load(
                 s.notes.push(format!(
                     "{} run(s) lack a start or completion time",
                     runs - timed
+                ));
+            }
+            if bad_run_payloads > 0 {
+                s.notes.push(format!(
+                    "{bad_run_payloads} malformed T3 run payload(s) defaulted to unknown"
                 ));
             }
         }
@@ -795,5 +808,49 @@ mod tests {
         ] {
             assert_eq!(link_in_fork_node(n), None, "{n}");
         }
+    }
+
+    #[test]
+    fn malformed_run_payload_records_session_note() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "create table projection_projects (
+                project_id text, workspace_root text, deleted_at text
+            );
+            create table orchestration_v2_projection_threads (
+                thread_id text, project_id text, title text, default_provider text,
+                created_at text, updated_at text, archived_at text, deleted_at text,
+                payload_json text
+            );
+            create table orchestration_v2_projection_runs (
+                thread_id text, ordinal integer, status text, payload_json text, provider text
+            );
+            create table orchestration_v2_projection_provider_threads (
+                thread_id text, provider_thread_id text, payload_json text
+            );
+            create table orchestration_v2_projection_provider_turns (
+                thread_id text, payload_json text
+            );
+            insert into projection_projects values ('p1', '/work/proj', null);
+            insert into orchestration_v2_projection_threads values (
+                't1', 'p1', 'Test', 'claudeAgent', '2026-01-01T00:00:00Z',
+                '2026-01-01T00:01:00Z', null, null, '{}'
+            );
+            insert into orchestration_v2_projection_runs values (
+                't1', 1, 'completed', '{malformed json', 'claudeAgent'
+            );",
+        )
+        .unwrap();
+        let out = load(&conn, None, "/work/proj", false).unwrap().unwrap();
+        assert_eq!(out.threads.len(), 1);
+        assert!(
+            out.threads[0]
+                .session
+                .notes
+                .iter()
+                .any(|n| n.contains("1 malformed T3 run payload(s) defaulted to unknown")),
+            "{:?}",
+            out.threads[0].session.notes
+        );
     }
 }
