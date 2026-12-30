@@ -335,13 +335,40 @@ pub struct Parsed {
     pub parent_tool_use: Option<String>,
 }
 
+fn parse_blocks(raw: &str, bad_blocks: &mut u64) -> Vec<Block> {
+    let Ok(items) = serde_json::from_str::<Vec<Box<RawValue>>>(raw) else {
+        if raw.trim_start().starts_with('[') {
+            *bad_blocks += 1;
+        }
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match serde_json::from_str::<Block>(item.get()) {
+            Ok(b) => out.push(b),
+            Err(_) => *bad_blocks += 1,
+        }
+    }
+    out
+}
+
+fn parse_inner_blocks(raw: &str) -> Vec<InnerBlock> {
+    let Ok(items) = serde_json::from_str::<Vec<Box<RawValue>>>(raw) else {
+        return Vec::new();
+    };
+    items
+        .into_iter()
+        .filter_map(|item| serde_json::from_str::<InnerBlock>(item.get()).ok())
+        .collect()
+}
+
 fn result_text(raw: &RawValue) -> (u64, String) {
     let s = raw.get();
     if s.starts_with('"') {
         let t: String = serde_json::from_str(s).unwrap_or_default();
         (t.chars().count() as u64, t)
     } else {
-        let blocks: Vec<InnerBlock> = serde_json::from_str(s).unwrap_or_default();
+        let blocks = parse_inner_blocks(s);
         let mut text = String::new();
         for b in blocks {
             if b.kind.as_deref() == Some("text")
@@ -504,7 +531,7 @@ fn text_of_user_content(raw: &RawValue) -> (bool, bool, String) {
         let cleaned = clean_user_block(&t).unwrap_or("").to_string();
         return (has_text, false, cleaned);
     }
-    let blocks: Vec<InnerBlock> = serde_json::from_str(s).unwrap_or_default();
+    let blocks = parse_inner_blocks(s);
     let mut has_text = false;
     let mut has_result = false;
     let mut texts = Vec::new();
@@ -605,6 +632,7 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
     let mut timed = 0u64;
     let mut orphan_results = 0u64;
     let mut session_id_mismatch = 0u64;
+    let mut bad_blocks = 0u64;
     let mut title_custom: Option<String> = None;
     let mut title_ai: Option<String> = None;
 
@@ -743,8 +771,7 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                     cur_req_ix = req_index.get(key).copied();
                 }
                 if let Some(content) = &msg.content {
-                    let blocks: Vec<Block> =
-                        serde_json::from_str(content.get()).unwrap_or_default();
+                    let blocks = parse_blocks(content.get(), &mut bad_blocks);
                     for b in blocks {
                         if b.kind.as_deref() != Some("tool_use") {
                             continue;
@@ -852,8 +879,7 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
                     if ts.is_some() {
                         last_ts = ts;
                     }
-                    let blocks: Vec<Block> =
-                        serde_json::from_str(content.get()).unwrap_or_default();
+                    let blocks = parse_blocks(content.get(), &mut bad_blocks);
                     let tur: Option<ToolUseResult> = r
                         .tool_use_result
                         .as_ref()
@@ -995,6 +1021,10 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
             "{} unparseable line(s) skipped",
             transcript.bad_lines
         ));
+    }
+    if bad_blocks > 0 {
+        s.notes
+            .push(format!("{bad_blocks} unparseable content block(s) skipped"));
     }
 
     // Account requests once, globally.
@@ -1892,5 +1922,43 @@ this line is not json
         assert_eq!(s2.turns_by_trigger["unknown"].tokens.input, 50);
         let req_sum2: u64 = s2.turns_by_trigger.values().map(|v| v.requests).sum();
         assert_eq!(req_sum2, t2.requests);
+    }
+
+    #[test]
+    fn bad_content_block_preserves_siblings_and_records_note() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let mut seen = HashMap::new();
+        let mut stats = Stats::default();
+        let mut cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            seen: &mut seen,
+            stats: &mut stats,
+        };
+        let text = [
+            r#"{"type":"user","uuid":"u1","sessionId":"s459","cwd":"/work/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"check"}}"#,
+            r#"{"type":"assistant","uuid":"a1","requestId":"r1","sessionId":"s459","cwd":"/work/proj","timestamp":"2026-01-01T00:00:01Z","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"/work/proj/a.rs"}},{"type":"tool_use","id":"t2","name":"Read","input":{"file_path":"/work/proj/b.rs"}}],"usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            r#"{"type":"user","uuid":"u2","sessionId":"s459","cwd":"/work/proj","timestamp":"2026-01-01T00:00:02Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok","is_error":false},{"type":"tool_result","tool_use_id":"t2","content":"bad","is_error":"yes"}]}}"#,
+        ]
+        .join("\n");
+        let c = Candidate {
+            path: "/work/proj/s459.jsonl".into(),
+            stem: "s459".into(),
+            kind: Kind::Main,
+        };
+        let s = parse(&c, &text, &mut cx).session;
+        assert_eq!(s.open_turns, 1);
+        assert!(
+            s.notes
+                .iter()
+                .any(|n| n.contains("1 unparseable content block(s) skipped")),
+            "{:?}",
+            s.notes
+        );
     }
 }

@@ -95,6 +95,7 @@ By default, outputs contain no message text, tool input or tool output.
 - Codex `openPage` web actions carry no HTTP status and are counted as `no-status`.
 - Claude billing mode is only as complete as the billing log. With no matching decision, it is `unknown`.
 - T3 run times measure orchestration. A run's native session may continue after T3 marks the run complete.
+- Malformed Claude content blocks are skipped individually (preserving sibling blocks in the same message) and counted in the session's `notes` (`<N> unparseable content block(s) skipped`); malformed T3 run payloads default to `unknown` and are counted in the session's `notes` (`<N> malformed T3 run payload(s) defaulted to unknown`).
 
 ## Documentation
 
