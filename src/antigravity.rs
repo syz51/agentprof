@@ -1772,6 +1772,69 @@ struct TurnItemPayload {
     input: Option<Value>,
     output: Option<Value>,
     failure: Option<FailurePayload>,
+    text: Option<Value>,
+    #[serde(rename = "scheduledTaskId")]
+    scheduled_task_id: Option<Value>,
+    #[serde(rename = "senderThreadId")]
+    sender_thread_id: Option<Value>,
+    #[serde(rename = "linkedSender")]
+    linked_sender: Option<Value>,
+    #[serde(rename = "createdBy")]
+    created_by: Option<Value>,
+}
+
+fn is_present_json(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => false,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(Value::Object(m)) => !m.is_empty(),
+        Some(Value::Number(_)) => true,
+    }
+}
+
+fn classify_turn_item_user_trigger(p: &TurnItemPayload, is_first: bool) -> &'static str {
+    if is_first {
+        return "first_prompt";
+    }
+    if is_present_json(p.scheduled_task_id.as_ref()) {
+        return "monitor_event";
+    }
+    if is_present_json(p.sender_thread_id.as_ref()) || is_present_json(p.linked_sender.as_ref()) {
+        return "subagent_message";
+    }
+    let text = p.text.as_ref().and_then(Value::as_str).unwrap_or("");
+    let trig = classify_turn_trigger(text, false);
+    if trig == "user_prompt"
+        && p.created_by
+            .as_ref()
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .is_some_and(|by| !by.is_empty() && by != "user")
+    {
+        "system_message"
+    } else {
+        trig
+    }
+}
+
+fn maybe_start_promptless_turn(
+    s: &mut Session,
+    turn_start: &mut Option<i64>,
+    turns: &mut u64,
+    item_ts: Option<i64>,
+) {
+    if turn_start.is_none()
+        && let Some(t) = item_ts
+    {
+        *turn_start = Some(t);
+        s.turns_by_trigger
+            .entry("unknown".into())
+            .or_default()
+            .add_turn();
+        *turns += 1;
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -2710,26 +2773,21 @@ pub fn parse_turn_items(
                 }
                 turn_start = item_ts;
                 last_ts = None;
+                let trig = classify_turn_item_user_trigger(&p, turns == 0);
+                s.turns_by_trigger
+                    .entry(trig.to_string())
+                    .or_default()
+                    .add_turn();
                 turns += 1;
             }
             "assistant_message" | "reasoning" => {
-                if turn_start.is_none()
-                    && let Some(t) = item_ts
-                {
-                    turn_start = Some(t);
-                    turns += 1;
-                }
+                maybe_start_promptless_turn(&mut s, &mut turn_start, &mut turns, item_ts);
                 if let Some(t) = en_ts.or(st_ts) {
                     last_ts = Some(last_ts.map_or(t, |c| c.max(t)));
                 }
             }
             "command_execution" => {
-                if turn_start.is_none()
-                    && let Some(t) = item_ts
-                {
-                    turn_start = Some(t);
-                    turns += 1;
-                }
+                maybe_start_promptless_turn(&mut s, &mut turn_start, &mut turns, item_ts);
                 if let Some(t) = en_ts.or(st_ts) {
                     last_ts = Some(last_ts.map_or(t, |c| c.max(t)));
                 }
@@ -2772,12 +2830,7 @@ pub fn parse_turn_items(
                 }
             }
             "dynamic_tool" => {
-                if turn_start.is_none()
-                    && let Some(t) = item_ts
-                {
-                    turn_start = Some(t);
-                    turns += 1;
-                }
+                maybe_start_promptless_turn(&mut s, &mut turn_start, &mut turns, item_ts);
                 if let Some(t) = en_ts.or(st_ts) {
                     last_ts = Some(last_ts.map_or(t, |c| c.max(t)));
                 }
@@ -2833,12 +2886,7 @@ pub fn parse_turn_items(
                 }
             }
             "file_change" | "file_search" => {
-                if turn_start.is_none()
-                    && let Some(t) = item_ts
-                {
-                    turn_start = Some(t);
-                    turns += 1;
-                }
+                maybe_start_promptless_turn(&mut s, &mut turn_start, &mut turns, item_ts);
                 if let Some(t) = en_ts.or(st_ts) {
                     last_ts = Some(last_ts.map_or(t, |c| c.max(t)));
                 }
@@ -2857,12 +2905,7 @@ pub fn parse_turn_items(
                 }
             }
             "web_search" => {
-                if turn_start.is_none()
-                    && let Some(t) = item_ts
-                {
-                    turn_start = Some(t);
-                    turns += 1;
-                }
+                maybe_start_promptless_turn(&mut s, &mut turn_start, &mut turns, item_ts);
                 if let Some(t) = en_ts.or(st_ts) {
                     last_ts = Some(last_ts.map_or(t, |c| c.max(t)));
                 }
@@ -3240,6 +3283,9 @@ mod tests {
         assert_eq!(p.session.total, None);
         assert_eq!(p.session.transcript.as_ref().unwrap().status, "turn-items");
         assert_eq!(p.session.turns, Some(1));
+        assert_eq!(p.session.turns_by_trigger.len(), 1);
+        assert_eq!(p.session.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(p.session.turns_by_trigger["first_prompt"].requests, 0);
         assert_eq!(p.session.active_ms, Some(10_000));
         assert_eq!(p.session.tools["Read"].calls, 1);
         assert_eq!(p.session.tools["run_command"].errors, 1);
@@ -3259,6 +3305,250 @@ mod tests {
             p.trace.locator_prefix.as_deref(),
             Some("thread:T-rot ordinal ")
         );
+    }
+
+    #[test]
+    fn turn_items_classify_turns_by_trigger_and_preserve_turn_partition() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+
+        let user_item = |ordinal: i64, ts: &str, payload: serde_json::Value| TurnItem {
+            ordinal,
+            kind: "user_message".into(),
+            status: "completed".into(),
+            updated_at: ts.into(),
+            payload_json: payload.to_string(),
+        };
+        let assistant_item = |ordinal: i64, ts: &str| TurnItem {
+            ordinal,
+            kind: "assistant_message".into(),
+            status: "completed".into(),
+            updated_at: ts.into(),
+            payload_json: serde_json::json!({
+                "startedAt": ts,
+                "completedAt": ts,
+            })
+            .to_string(),
+        };
+
+        let items = vec![
+            // Turn 1: turns == 0 must always classify as first_prompt even with
+            // automated metadata or wake-up text.
+            user_item(
+                1,
+                "2026-12-30T01:00:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:00:00Z",
+                    "createdBy": "agent",
+                    "scheduledTaskId": "sched-initial",
+                    "text": "Stop hook feedback:\ninitial task prompt",
+                }),
+            ),
+            assistant_item(2, "2026-12-30T01:00:05Z"),
+            // Turn 2: explicit user follow-up (with null/empty automated fields ignored).
+            user_item(
+                3,
+                "2026-12-30T01:01:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:01:00Z",
+                    "createdBy": "user",
+                    "scheduledTaskId": null,
+                    "senderThreadId": "",
+                    "linkedSender": null,
+                    "text": "Please also check the edge cases.",
+                }),
+            ),
+            assistant_item(4, "2026-12-30T01:01:04Z"),
+            // Turn 3: scheduledTaskId -> monitor_event (even if text looks like a plain prompt).
+            user_item(
+                5,
+                "2026-12-30T01:02:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:02:00Z",
+                    "createdBy": "user",
+                    "scheduledTaskId": "sched-42",
+                    "text": "Run the nightly health check.",
+                }),
+            ),
+            assistant_item(6, "2026-12-30T01:02:03Z"),
+            // Turn 4: senderThreadId -> subagent_message.
+            user_item(
+                7,
+                "2026-12-30T01:03:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:03:00Z",
+                    "createdBy": "agent",
+                    "senderThreadId": "thread-child-1",
+                    "text": "Subagent finished indexing.",
+                }),
+            ),
+            assistant_item(8, "2026-12-30T01:03:02Z"),
+            // Turn 5: linkedSender (object payload) -> subagent_message.
+            user_item(
+                9,
+                "2026-12-30T01:04:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:04:00Z",
+                    "createdBy": "agent",
+                    "linkedSender": {"threadId": "thread-peer-2", "name": "reviewer"},
+                    "text": "Peer review ready.",
+                }),
+            ),
+            assistant_item(10, "2026-12-30T01:04:02Z"),
+            // Turn 6: T3/Antigravity wrapped wake_up_hook text.
+            user_item(
+                11,
+                "2026-12-30T01:05:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:05:00Z",
+                    "createdBy": "system",
+                    "text": "<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\nStop hook feedback:\n[open-items]: finish filing\n</user_request>",
+                }),
+            ),
+            assistant_item(12, "2026-12-30T01:05:02Z"),
+            // Turn 7: Antigravity wrapped background_task text.
+            user_item(
+                13,
+                "2026-12-30T01:06:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:06:00Z",
+                    "createdBy": "user",
+                    "text": "<USER_REQUEST>\n<task-notification><task-id>bg-1</task-id><status>completed</status></task-notification>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>ignored</ADDITIONAL_METADATA>",
+                }),
+            ),
+            assistant_item(14, "2026-12-30T01:06:02Z"),
+            // Turn 8: non-"user" createdBy whose text classifies as user_prompt -> system_message.
+            user_item(
+                15,
+                "2026-12-30T01:07:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:07:00Z",
+                    "createdBy": "system",
+                    "text": "Automated orchestration check-in.",
+                }),
+            ),
+            assistant_item(16, "2026-12-30T01:07:02Z"),
+            // Turn 9: omitted createdBy with normal text -> user_prompt.
+            user_item(
+                17,
+                "2026-12-30T01:08:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:08:00Z",
+                    "text": "Looks good, wrap up.",
+                }),
+            ),
+            assistant_item(18, "2026-12-30T01:08:02Z"),
+        ];
+
+        let p = parse_turn_items(
+            "11111111-2222-3333-4444-555555555555",
+            "T-trig",
+            Path::new("/tmp/statev2.sqlite"),
+            &items,
+            base_meta(),
+            &cx,
+        );
+        let s = &p.session;
+        assert_eq!(s.transcript.as_ref().unwrap().bad_lines, 0);
+        assert_eq!(s.turns, Some(9));
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 2);
+        assert_eq!(s.turns_by_trigger["monitor_event"].turns, 1);
+        assert_eq!(s.turns_by_trigger["subagent_message"].turns, 2);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].turns, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].turns, 1);
+        assert_eq!(s.turns_by_trigger["system_message"].turns, 1);
+        assert!(!s.turns_by_trigger.contains_key("unknown"));
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
+        for st in s.turns_by_trigger.values() {
+            assert_eq!(st.requests, 0);
+            assert_eq!(st.tokens, Tokens::default());
+        }
+
+        // Prompt-less session starting with assistant/tool items records "unknown",
+        // and any subsequent user_message classifies as a follow-up while preserving
+        // sum(turns_by_trigger[k].turns) == s.turns.unwrap().
+        let promptless_items = vec![
+            TurnItem {
+                ordinal: 1,
+                kind: "dynamic_tool".into(),
+                status: "completed".into(),
+                updated_at: "2026-12-30T02:00:02Z".into(),
+                payload_json: serde_json::json!({
+                    "startedAt": "2026-12-30T02:00:00Z",
+                    "completedAt": "2026-12-30T02:00:02Z",
+                    "toolName": "Read",
+                    "input": {"Path": "/work/proj/README.md"},
+                    "output": "hi",
+                })
+                .to_string(),
+            },
+            TurnItem {
+                ordinal: 2,
+                kind: "command_execution".into(),
+                status: "completed".into(),
+                updated_at: "2026-12-30T02:00:05Z".into(),
+                payload_json: serde_json::json!({
+                    "startedAt": "2026-12-30T02:00:03Z",
+                    "completedAt": "2026-12-30T02:00:05Z",
+                    "input": "git status",
+                    "output": "Command exited with code 0.\n",
+                })
+                .to_string(),
+            },
+            user_item(
+                3,
+                "2026-12-30T02:01:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T02:01:00Z",
+                    "createdBy": "user",
+                    "text": "Continue from here.",
+                }),
+            ),
+            assistant_item(4, "2026-12-30T02:01:03Z"),
+            // Timestamp-less user_message leaves turn_start=None, so the following
+            // activity item opens a prompt-less "unknown" turn; both must be counted
+            // in turns_by_trigger to preserve the partition invariant.
+            TurnItem {
+                ordinal: 5,
+                kind: "user_message".into(),
+                status: "completed".into(),
+                updated_at: "not-a-timestamp".into(),
+                payload_json: serde_json::json!({
+                    "createdBy": "agent",
+                    "text": "Orchestrator nudge",
+                })
+                .to_string(),
+            },
+            TurnItem {
+                ordinal: 6,
+                kind: "web_search".into(),
+                status: "completed".into(),
+                updated_at: "2026-12-30T02:02:05Z".into(),
+                payload_json: serde_json::json!({
+                    "startedAt": "2026-12-30T02:02:01Z",
+                    "completedAt": "2026-12-30T02:02:05Z",
+                })
+                .to_string(),
+            },
+        ];
+        let p2 = parse_turn_items(
+            "22222222-3333-4444-5555-666666666666",
+            "T-promptless",
+            Path::new("/tmp/statev2.sqlite"),
+            &promptless_items,
+            base_meta(),
+            &cx,
+        );
+        let s2 = &p2.session;
+        assert_eq!(s2.turns, Some(4));
+        assert_eq!(s2.turns_by_trigger["unknown"].turns, 2);
+        assert_eq!(s2.turns_by_trigger["user_prompt"].turns, 1);
+        assert_eq!(s2.turns_by_trigger["system_message"].turns, 1);
+        let trig_turns_2: u64 = s2.turns_by_trigger.values().map(|v| v.turns).sum();
+        assert_eq!(trig_turns_2, s2.turns.unwrap());
     }
 
     #[test]
