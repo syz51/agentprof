@@ -435,31 +435,92 @@ fn is_poll_tool(name: &str) -> bool {
     matches!(name, "TaskOutput" | "BashOutput") || name.ends_with("task_status")
 }
 
+fn is_prompt_envelope_or_trigger_tag(s: &str) -> bool {
+    s.starts_with("<task-notification>")
+        || s.starts_with("<USER_REQUEST>")
+        || s.starts_with("<user_request>")
+        || s.starts_with("<t3_code_instructions>")
+        || s.starts_with("<t3_code_orchestration_instructions>")
+        || s.starts_with("<SYSTEM_MESSAGE>")
+}
+
+/// If `s` begins with an XML-style opening tag `<tag>` (or `<tag attr=...>`),
+/// returns the tag name and the slice after the opening `>`.
+fn leading_xml_tag(s: &str) -> Option<(&str, &str)> {
+    let rest = s.strip_prefix('<')?;
+    let end = rest.find('>')?;
+    let header = &rest[..end];
+    if header.is_empty()
+        || header.starts_with(char::is_whitespace)
+        || header.ends_with('/')
+        || header.contains(['\n', '\r'])
+    {
+        return None;
+    }
+    let name = header.split_whitespace().next()?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() && first != '_' {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':')) {
+        return None;
+    }
+    Some((name, &rest[end + 1..]))
+}
+
+/// Drops empty text and leading Claude injected context tags (such as
+/// `<ide_opened_file>`, `<ide_selection>`, `<system-reminder>`,
+/// `<local-command-caveat>`, etc.), while keeping real prompts and recognized
+/// prompt/trigger envelopes.
+fn clean_user_block(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    loop {
+        if s.is_empty() {
+            return None;
+        }
+        if is_prompt_envelope_or_trigger_tag(s) {
+            let unwrapped =
+                crate::session::unwrap_system_message(crate::session::unwrap_prompt_envelope(s));
+            return (!unwrapped.is_empty()).then_some(s);
+        }
+        let Some((tag, after_open)) = leading_xml_tag(s) else {
+            return Some(s);
+        };
+        let close = format!("</{tag}>");
+        // Unclosed injected tag (e.g. truncated context block): skip it
+        // rather than letting text inside it trigger false classifications.
+        let close_pos = after_open.find(&close)?;
+        s = after_open[close_pos + close.len()..].trim();
+    }
+}
+
 fn text_of_user_content(raw: &RawValue) -> (bool, bool, String) {
-    // Returns (has_text, has_tool_result, first text).
+    // Returns (has_text, has_tool_result, cleaned text for trigger/interrupt checks).
     let s = raw.get();
     if s.starts_with('"') {
         let t: String = serde_json::from_str(s).unwrap_or_default();
-        return (!t.is_empty(), false, t);
+        let has_text = !t.is_empty();
+        let cleaned = clean_user_block(&t).unwrap_or("").to_string();
+        return (has_text, false, cleaned);
     }
     let blocks: Vec<InnerBlock> = serde_json::from_str(s).unwrap_or_default();
     let mut has_text = false;
     let mut has_result = false;
-    let mut first = String::new();
-    for b in blocks {
+    let mut texts = Vec::new();
+    for b in &blocks {
         match b.kind.as_deref() {
             Some("text") => {
-                let txt = b.text.unwrap_or_default();
-                if !has_text || first.trim().is_empty() {
-                    first = txt;
-                }
                 has_text = true;
+                if let Some(txt) = b.text.as_deref().and_then(clean_user_block) {
+                    texts.push(txt);
+                }
             }
             Some("tool_result") => has_result = true,
             _ => {}
         }
     }
-    (has_text, has_result, first)
+    (has_text, has_result, texts.join("\n"))
 }
 
 /// A transcript's bytes as text. A line that is not valid UTF-8 (a damaged
@@ -1026,12 +1087,11 @@ pub fn parse(c: &Candidate, text: &str, cx: &mut Ctx) -> Parsed {
             .add_request(tool_calls, &rq.tokens, usd);
         batching.add_request(tool_calls);
         prev_step_kind = Some(step_kind);
-        if let Some(trig) = &rq.trigger {
-            s.turns_by_trigger
-                .entry(trig.clone())
-                .or_default()
-                .add_request(&rq.tokens, usd);
-        }
+        let trig = rq.trigger.as_deref().unwrap_or("unknown");
+        s.turns_by_trigger
+            .entry(trig.to_string())
+            .or_default()
+            .add_request(&rq.tokens, usd);
         let prompt = rq.tokens.prompt();
         if usd.is_some_and(|c| c.long_context) {
             tr.long_context.push((prompt, rq.line));
@@ -1688,5 +1748,149 @@ this line is not json
         assert_eq!(s.turns_by_trigger["user_prompt"].requests, 0);
         let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
         assert_eq!(trig_turns, s.turns.unwrap());
+    }
+
+    #[test]
+    fn multi_block_user_content_skips_injected_context_for_trigger_and_interrupt() {
+        let text = [
+            // Turn 1: leading <ide_opened_file> + first prompt -> first_prompt
+            r#"{"type":"user","uuid":"u1","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>The user opened src/claude.rs</ide_opened_file>"},{"type":"text","text":"start task"}]}}"#,
+            r#"{"type":"assistant","uuid":"a1","requestId":"r1","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:00:01Z","message":{"id":"m1","model":"claude-opus-5-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":100,"output_tokens":10}}}"#,
+            // Turn 2: leading <ide_opened_file> before <task-notification> -> background_task
+            r#"{"type":"user","uuid":"u2","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:01:00Z","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>The user opened src/claude.rs</ide_opened_file>"},{"type":"text","text":"<task-notification><task-id>bg1</task-id><summary>build finished</summary></task-notification>"}]}}"#,
+            r#"{"type":"assistant","uuid":"a2","requestId":"r2","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:01:01Z","message":{"id":"m2","model":"claude-opus-5-5","content":[{"type":"text","text":"bg noted"}],"usage":{"input_tokens":200,"output_tokens":20}}}"#,
+            // Turn 3: leading <ide_selection> + <system-reminder> before monitor <task-notification> -> monitor_event
+            r#"{"type":"user","uuid":"u3","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:02:00Z","message":{"role":"user","content":[{"type":"text","text":"<ide_selection>fn parse()</ide_selection>"},{"type":"text","text":"<system-reminder>current context</system-reminder>"},{"type":"text","text":"<task-notification><summary>Monitor event: build ready</summary></task-notification>"}]}}"#,
+            r#"{"type":"assistant","uuid":"a3","requestId":"r3","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:02:01Z","message":{"id":"m3","model":"claude-opus-5-5","content":[{"type":"text","text":"monitor noted"}],"usage":{"input_tokens":300,"output_tokens":30}}}"#,
+            // Turn 4: leading <system-reminder> before Stop hook feedback: -> wake_up_hook
+            r#"{"type":"user","uuid":"u4","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:03:00Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>remember rules</system-reminder>"},{"type":"text","text":"Stop hook feedback:\n[open-items]: add Open items line"}]}}"#,
+            r#"{"type":"assistant","uuid":"a4","requestId":"r4","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:03:01Z","message":{"id":"m4","model":"claude-opus-5-5","content":[{"type":"text","text":"Open items: none"}],"usage":{"input_tokens":400,"output_tokens":40}}}"#,
+            // Turn 5: leading <local-command-caveat> before Wake-up hook: -> wake_up_hook
+            r#"{"type":"user","uuid":"u5","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:04:00Z","message":{"role":"user","content":[{"type":"text","text":"<local-command-caveat>Caveat: local command</local-command-caveat>"},{"type":"text","text":"Wake-up hook: check progress"}]}}"#,
+            r#"{"type":"assistant","uuid":"a5","requestId":"r5","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:04:01Z","message":{"id":"m5","model":"claude-opus-5-5","content":[{"type":"text","text":"checking"}],"usage":{"input_tokens":500,"output_tokens":50}}}"#,
+            // Turn 6: <system-reminder> mentioning <task-notification> + ordinary prompt -> user_prompt
+            r#"{"type":"user","uuid":"u6","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:05:00Z","message":{"role":"user","content":[{"type":"text","text":"<system-reminder>Docs mention <task-notification> tags</system-reminder>"},{"type":"text","text":"please explain the diff"}]}}"#,
+            r#"{"type":"assistant","uuid":"a6","requestId":"r6","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:05:01Z","message":{"id":"m6","model":"claude-opus-5-5","content":[{"type":"text","text":"here is the diff"}],"usage":{"input_tokens":600,"output_tokens":60}}}"#,
+            // Interrupt preceded by <ide_opened_file> -> aborts += 1, not a new turn
+            r#"{"type":"user","uuid":"u7","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:05:02Z","message":{"role":"user","content":[{"type":"text","text":"<ide_opened_file>src/claude.rs</ide_opened_file>"},{"type":"text","text":"[Request interrupted by user]"}]}}"#,
+            // Turn 7: single-string content with leading <system-reminder> before Stop hook feedback: -> wake_up_hook
+            r#"{"type":"user","uuid":"u8","sessionId":"s855","cwd":"/work/proj","timestamp":"2026-01-01T00:06:00Z","message":{"role":"user","content":"<system-reminder>ctx</system-reminder>\nStop hook feedback:\nwrap up"}}"#,
+        ]
+        .join("\n");
+
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let mut seen = HashMap::new();
+        let mut stats = Stats::default();
+        let mut cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            seen: &mut seen,
+            stats: &mut stats,
+        };
+        let c = Candidate {
+            path: "/work/proj/s855.jsonl".into(),
+            stem: "s855".into(),
+            kind: Kind::Main,
+        };
+        let s = parse(&c, &text, &mut cx).session;
+
+        assert_eq!(s.turns, Some(7));
+        assert_eq!(s.aborts, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].requests, 1);
+        assert_eq!(s.turns_by_trigger["first_prompt"].tokens.input, 100);
+        assert_eq!(s.turns_by_trigger["background_task"].turns, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].requests, 1);
+        assert_eq!(s.turns_by_trigger["background_task"].tokens.input, 200);
+        assert_eq!(s.turns_by_trigger["monitor_event"].turns, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].requests, 1);
+        assert_eq!(s.turns_by_trigger["monitor_event"].tokens.input, 300);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].turns, 3);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].requests, 2);
+        assert_eq!(s.turns_by_trigger["wake_up_hook"].tokens.input, 900);
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].requests, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].tokens.input, 600);
+
+        let total = s.total.as_ref().unwrap();
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        let trig_reqs: u64 = s.turns_by_trigger.values().map(|v| v.requests).sum();
+        let trig_input: u64 = s.turns_by_trigger.values().map(|v| v.tokens.input).sum();
+        let trig_usd: f64 = s.turns_by_trigger.values().map(|v| v.priced_usd).sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
+        assert_eq!(trig_reqs, total.requests);
+        assert_eq!(trig_input, total.tokens.input);
+        assert!((trig_usd - s.cost.usd.unwrap()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn untriggered_timestamp_less_assistant_requests_attribute_to_unknown() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let mut seen = HashMap::new();
+        let mut stats = Stats::default();
+        let mut cx = Ctx {
+            pricing: &pricing,
+            tz: &tz,
+            include_titles: false,
+            large_output_chars: 100_000,
+            context_ratio: 0.9,
+            archive: &crate::archive::TEST,
+            seen: &mut seen,
+            stats: &mut stats,
+        };
+
+        // Case 1: early timestamp-less user + assistant before a timed turn.
+        let text = [
+            r#"{"type":"user","uuid":"u0","sessionId":"s855u1","cwd":"/work/proj","message":{"role":"user","content":"early untimed"}}"#,
+            r#"{"type":"assistant","uuid":"a0","requestId":"ru0","sessionId":"s855u1","cwd":"/work/proj","message":{"id":"mu0","model":"claude-opus-5-5","content":[{"type":"text","text":"early reply"}],"usage":{"input_tokens":150,"output_tokens":15}}}"#,
+            r#"{"type":"user","uuid":"u1","sessionId":"s855u1","cwd":"/work/proj","timestamp":"2026-01-01T00:00:00Z","message":{"role":"user","content":"timed prompt"}}"#,
+            r#"{"type":"assistant","uuid":"a1","requestId":"ru1","sessionId":"s855u1","cwd":"/work/proj","timestamp":"2026-01-01T00:00:02Z","message":{"id":"mu1","model":"claude-opus-5-5","content":[{"type":"text","text":"timed reply"}],"usage":{"input_tokens":250,"output_tokens":25}}}"#,
+        ]
+        .join("\n");
+        let c1 = Candidate {
+            path: "/work/proj/s855u1.jsonl".into(),
+            stem: "s855u1".into(),
+            kind: Kind::Main,
+        };
+        let s1 = parse(&c1, &text, &mut cx).session;
+        let t1 = s1.total.as_ref().unwrap();
+        assert_eq!(t1.requests, 2);
+        assert_eq!(s1.turns, Some(1));
+        assert_eq!(s1.turns_by_trigger["unknown"].turns, 0);
+        assert_eq!(s1.turns_by_trigger["unknown"].requests, 1);
+        assert_eq!(s1.turns_by_trigger["unknown"].tokens.input, 150);
+        assert_eq!(s1.turns_by_trigger["unknown"].tokens.output, 15);
+        assert_eq!(s1.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s1.turns_by_trigger["first_prompt"].requests, 1);
+        assert_eq!(s1.turns_by_trigger["first_prompt"].tokens.input, 250);
+        let req_sum1: u64 = s1.turns_by_trigger.values().map(|v| v.requests).sum();
+        let turn_sum1: u64 = s1.turns_by_trigger.values().map(|v| v.turns).sum();
+        let usd_sum1: f64 = s1.turns_by_trigger.values().map(|v| v.priced_usd).sum();
+        assert_eq!(req_sum1, t1.requests);
+        assert_eq!(turn_sum1, s1.turns.unwrap());
+        assert!((usd_sum1 - s1.cost.usd.unwrap()).abs() < 1e-12);
+
+        // Case 2: session with only a timestamp-less assistant request and no turns.
+        let only_untimed = r#"{"type":"assistant","uuid":"a9","requestId":"ru9","sessionId":"s855u2","cwd":"/work/proj","message":{"id":"mu9","model":"claude-opus-5-5","content":[{"type":"text","text":"orphan"}],"usage":{"input_tokens":50,"output_tokens":5}}}"#;
+        let c2 = Candidate {
+            path: "/work/proj/s855u2.jsonl".into(),
+            stem: "s855u2".into(),
+            kind: Kind::Main,
+        };
+        let s2 = parse(&c2, only_untimed, &mut cx).session;
+        let t2 = s2.total.as_ref().unwrap();
+        assert_eq!(s2.turns, None);
+        assert_eq!(t2.requests, 1);
+        assert_eq!(s2.turns_by_trigger["unknown"].turns, 0);
+        assert_eq!(s2.turns_by_trigger["unknown"].requests, 1);
+        assert_eq!(s2.turns_by_trigger["unknown"].tokens.input, 50);
+        let req_sum2: u64 = s2.turns_by_trigger.values().map(|v| v.requests).sum();
+        assert_eq!(req_sum2, t2.requests);
     }
 }
