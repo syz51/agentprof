@@ -1781,6 +1781,8 @@ struct TurnItemPayload {
     linked_sender: Option<Value>,
     #[serde(rename = "createdBy")]
     created_by: Option<Value>,
+    #[serde(rename = "idleCompaction")]
+    idle_compaction: Option<Value>,
 }
 
 fn is_present_json(v: Option<&Value>) -> bool {
@@ -2766,6 +2768,9 @@ pub fn parse_turn_items(
 
         match item.kind.as_str() {
             "user_message" => {
+                if is_present_json(p.idle_compaction.as_ref()) {
+                    continue;
+                }
                 if let (Some(st), Some(lt)) = (turn_start, last_ts) {
                     active += (lt - st).max(0);
                     timed += 1;
@@ -3549,6 +3554,174 @@ mod tests {
         assert_eq!(s2.turns_by_trigger["system_message"].turns, 1);
         let trig_turns_2: u64 = s2.turns_by_trigger.values().map(|v| v.turns).sum();
         assert_eq!(trig_turns_2, s2.turns.unwrap());
+    }
+
+    #[test]
+    fn turn_items_exclude_idle_compaction_user_messages() {
+        let pricing = Pricing::load(None).unwrap();
+        let tz = TimeZone::UTC;
+        let cx = test_ctx(&pricing, &tz);
+
+        let user_item = |ordinal: i64, ts: &str, payload: serde_json::Value| TurnItem {
+            ordinal,
+            kind: "user_message".into(),
+            status: "completed".into(),
+            updated_at: ts.into(),
+            payload_json: payload.to_string(),
+        };
+        let assistant_item = |ordinal: i64, ts: &str| TurnItem {
+            ordinal,
+            kind: "assistant_message".into(),
+            status: "completed".into(),
+            updated_at: ts.into(),
+            payload_json: serde_json::json!({
+                "startedAt": ts,
+                "completedAt": ts,
+            })
+            .to_string(),
+        };
+
+        let items = vec![
+            // Leading idleCompaction row must not claim first_prompt or open a turn.
+            user_item(
+                1,
+                "2026-12-30T00:55:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T00:55:00Z",
+                    "createdBy": "user",
+                    "idleCompaction": {"reason": "idle"},
+                    "text": "Compacted context summary",
+                }),
+            ),
+            // Turn 1: first real user message -> first_prompt (active interval: 01:00:00..01:00:10 = 10s).
+            user_item(
+                2,
+                "2026-12-30T01:00:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:00:00Z",
+                    "createdBy": "user",
+                    "text": "Start working on the task.",
+                }),
+            ),
+            assistant_item(3, "2026-12-30T01:00:03Z"),
+            // Mid-turn idleCompaction row must not split or reset turn 1's active interval.
+            user_item(
+                4,
+                "2026-12-30T01:00:05Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:00:05Z",
+                    "createdBy": "user",
+                    "idleCompaction": true,
+                    "text": "Mid-turn compaction note",
+                }),
+            ),
+            assistant_item(5, "2026-12-30T01:00:10Z"),
+            // Between-turns idleCompaction row must not open a fake turn or affect turn 1's interval.
+            user_item(
+                6,
+                "2026-12-30T01:30:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T01:30:00Z",
+                    "createdBy": "user",
+                    "idleCompaction": {"reason": "idle", "compactedAt": "2026-12-30T01:30:00Z"},
+                    "text": "Session compacted while idle",
+                }),
+            ),
+            // Turn 2: explicit null idleCompaction is still a real user turn (02:00:00..02:00:05 = 5s).
+            user_item(
+                7,
+                "2026-12-30T02:00:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T02:00:00Z",
+                    "createdBy": "user",
+                    "idleCompaction": null,
+                    "text": "Now run the verification checks.",
+                }),
+            ),
+            assistant_item(8, "2026-12-30T02:00:05Z"),
+            // Turn 3: false/empty idleCompaction is still a real user turn (02:01:00..02:01:03 = 3s).
+            user_item(
+                9,
+                "2026-12-30T02:01:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T02:01:00Z",
+                    "createdBy": "user",
+                    "idleCompaction": false,
+                    "text": "Looks good, wrap up.",
+                }),
+            ),
+            assistant_item(10, "2026-12-30T02:01:03Z"),
+            // Trailing idleCompaction row must not increment turns or open_turns.
+            user_item(
+                11,
+                "2026-12-30T02:30:00Z",
+                serde_json::json!({
+                    "startedAt": "2026-12-30T02:30:00Z",
+                    "createdBy": "user",
+                    "idleCompaction": {"reason": "idle"},
+                    "text": "Final idle compaction summary",
+                }),
+            ),
+        ];
+
+        let p = parse_turn_items(
+            "33333333-4444-5555-6666-777777777777",
+            "T-idle-compact",
+            Path::new("/tmp/statev2.sqlite"),
+            &items,
+            base_meta(),
+            &cx,
+        );
+        let s = &p.session;
+        assert_eq!(s.turns, Some(3));
+        assert_eq!(s.open_turns, 0);
+        assert_eq!(s.active_ms, Some(18_000));
+        assert_eq!(
+            p.trace.intervals,
+            vec![
+                (
+                    parse_ts("2026-12-30T01:00:00Z").unwrap(),
+                    parse_ts("2026-12-30T01:00:10Z").unwrap(),
+                ),
+                (
+                    parse_ts("2026-12-30T02:00:00Z").unwrap(),
+                    parse_ts("2026-12-30T02:00:05Z").unwrap(),
+                ),
+                (
+                    parse_ts("2026-12-30T02:01:00Z").unwrap(),
+                    parse_ts("2026-12-30T02:01:03Z").unwrap(),
+                ),
+            ]
+        );
+        assert_eq!(s.turns_by_trigger.len(), 2);
+        assert_eq!(s.turns_by_trigger["first_prompt"].turns, 1);
+        assert_eq!(s.turns_by_trigger["user_prompt"].turns, 2);
+        let trig_turns: u64 = s.turns_by_trigger.values().map(|v| v.turns).sum();
+        assert_eq!(trig_turns, s.turns.unwrap());
+
+        // Session with only an idleCompaction user_message has no turns or active time.
+        let only_compaction = vec![user_item(
+            1,
+            "2026-12-30T03:00:00Z",
+            serde_json::json!({
+                "startedAt": "2026-12-30T03:00:00Z",
+                "createdBy": "user",
+                "idleCompaction": {"reason": "idle"},
+                "text": "Only compaction",
+            }),
+        )];
+        let p_only = parse_turn_items(
+            "44444444-5555-6666-7777-888888888888",
+            "T-only-idle-compact",
+            Path::new("/tmp/statev2.sqlite"),
+            &only_compaction,
+            base_meta(),
+            &cx,
+        );
+        assert_eq!(p_only.session.turns, None);
+        assert_eq!(p_only.session.open_turns, 0);
+        assert_eq!(p_only.session.active_ms, None);
+        assert!(p_only.session.turns_by_trigger.is_empty());
     }
 
     #[test]
