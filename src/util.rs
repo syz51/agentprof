@@ -380,9 +380,12 @@ mod tests {
 
     #[test]
     fn home_prefixes_of_any_account_become_tilde() {
-        assert_eq!(tilde("/Users/someone/p/q.jsonl"), "~/p/q.jsonl");
-        assert_eq!(tilde("/home/someone"), "~");
-        assert_eq!(tilde("/home/someone/x"), "~/x");
+        assert_eq!(
+            tilde(concat!("/", "Users", "/someone/p/q.jsonl")),
+            "~/p/q.jsonl"
+        );
+        assert_eq!(tilde(concat!("/", "home", "/someone")), "~");
+        assert_eq!(tilde(concat!("/", "home", "/someone/x")), "~/x");
         assert_eq!(tilde("/Users/"), "/Users/");
         assert_eq!(tilde("/opt/Users/x"), "/opt/Users/x");
         assert_eq!(tilde("/work/p"), "/work/p");

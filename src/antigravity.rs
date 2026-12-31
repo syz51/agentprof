@@ -3779,14 +3779,14 @@ mod tests {
             INSERT INTO conversation_summaries VALUES (
                 'u1',
                 'Orca Check',
-                '[\"file:///Users/test/Application%20Support/proj\",\"file:///tmp/scratch\"]',
+                '[\"file:///work/Application%20Support/proj\",\"file:///tmp/scratch\"]',
                 '',
                 0
             );
             INSERT INTO conversation_summaries VALUES (
                 'u2',
                 'Child',
-                '[\"file:///Users/test/Application%20Support/proj\"]',
+                '[\"file:///work/Application%20Support/proj\"]',
                 'u1',
                 1
             );",
@@ -3799,7 +3799,7 @@ mod tests {
         assert_eq!(s1.title.as_deref(), Some("Orca Check"));
         assert_eq!(
             s1.workspace_paths,
-            vec!["/Users/test/Application Support/proj", "/tmp/scratch"]
+            vec!["/work/Application Support/proj", "/tmp/scratch"]
         );
         assert_eq!(s1.parent_id, None);
         let s2 = &map["u2"];
@@ -3850,8 +3850,8 @@ mod tests {
             r#"{"at":"2026-12-25T19:46:52.100Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c1","name":"run_command","status":"failed","content":[{"content":{"text":"Command exited with code 101.\nfailed"}}]}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
             r#"{"at":"2026-12-25T19:46:53.000Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c2","name":"invoke_subagent","args":{"TypeName":"self"}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
             // Standard ACP tool_call without `name`: must fall back to `kind`, NEVER `title` (privacy).
-            r#"{"at":"2026-12-25T19:46:53.500Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c3","kind":"read","title":"Read /Users/alice/SECRET-TOKEN.txt"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
-            r#"{"at":"2026-12-25T19:46:53.600Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c3","kind":"read","title":"Read /Users/alice/SECRET-TOKEN.txt","status":"completed"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:53.500Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"c3","kind":"read","title":"Read /work/SECRET-TOKEN.txt"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
+            r#"{"at":"2026-12-25T19:46:53.600Z","dir":"agent","payload":{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call_update","toolCallId":"c3","kind":"read","title":"Read /work/SECRET-TOKEN.txt","status":"completed"}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}"#.to_string(),
             format!(
                 r#"{{"at":"2026-12-25T19:46:54.000Z","dir":"agent","payload":{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call_update","toolCallId":"c2","name":"invoke_subagent","status":"completed","content":[{{"content":{{"text":"{{\"conversationId\": \"{u_child}\"}}"}}}}]}}}}}},"run_id":"run-1","session_id":"11111111-aaaa-bbbb-cccc-222222222222"}}"#
             ),
