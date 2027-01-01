@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, ValueEnum};
@@ -2038,31 +2038,99 @@ fn jsonl_bytes<T: Serialize>(rows: &[T]) -> Result<Vec<u8>> {
     Ok(w)
 }
 
-/// Writes one scan's files into `dir` so that a stop never leaves a mix of
-/// two scans: every file goes to a hidden temporary name first, and the
-/// files are renamed into place only after all of them are written, in the
-/// given order. A failed write removes the temporary files and leaves the
-/// previous scan untouched.
-fn write_outputs(dir: &Path, files: &[(&str, Vec<u8>)]) -> Result<()> {
-    let tmp = |name: &str| dir.join(format!(".{name}.{}.tmp", std::process::id()));
-    let staged = files.iter().try_for_each(|(name, bytes)| -> Result<()> {
-        let p = tmp(name);
-        let mut f =
-            std::fs::File::create(&p).with_context(|| format!("creating {}", p.display()))?;
-        f.write_all(bytes)
-            .and_then(|()| f.sync_all())
-            .with_context(|| format!("writing {}", p.display()))
-    });
-    if let Err(e) = staged {
-        for (name, _) in files {
-            // Best effort: the write error above is the one to report.
-            let _ = std::fs::remove_file(tmp(name));
-        }
-        return Err(e);
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_STAGING_ATTEMPTS: usize = 64;
+
+fn cleanup_staged<'a>(paths: impl IntoIterator<Item = &'a Path>) {
+    for path in paths {
+        // Best effort: the primary write or rename error is the one to report.
+        let _ = std::fs::remove_file(path);
     }
-    for (name, _) in files {
-        let to = dir.join(name);
-        std::fs::rename(tmp(name), &to).with_context(|| format!("replacing {}", to.display()))?;
+}
+
+fn open_staging_file(
+    dir: &Path,
+    name: &str,
+    pid: u32,
+    seq_counter: &AtomicU64,
+    preferred_seq: u64,
+) -> Result<(PathBuf, std::fs::File)> {
+    let mut seq = preferred_seq;
+    for attempt in 0..MAX_STAGING_ATTEMPTS {
+        let path = dir.join(format!(".{name}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                if attempt + 1 == MAX_STAGING_ATTEMPTS {
+                    return Err(err).with_context(|| {
+                        format!(
+                            "creating unique staging file for {} after {} attempts",
+                            dir.join(name).display(),
+                            MAX_STAGING_ATTEMPTS
+                        )
+                    });
+                }
+                seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("creating {}", path.display()));
+            }
+        }
+    }
+    unreachable!("MAX_STAGING_ATTEMPTS > 0")
+}
+
+/// Writes one scan's files into `dir` so that a stop never leaves a mix of
+/// two scans: every file goes to a unique hidden temporary name first
+/// (`create_new`), and the files are renamed into place only after all of
+/// them are written and synced, in the given order. Any write or rename error
+/// removes all remaining uncommitted temporary files.
+fn write_outputs(dir: &Path, files: &[(&str, Vec<u8>)]) -> Result<()> {
+    write_outputs_with(dir, files, &STAGING_SEQ, |_name, _path, file, bytes| {
+        file.write_all(bytes).and_then(|()| file.sync_all())
+    })
+}
+
+fn write_outputs_with<W>(
+    dir: &Path,
+    files: &[(&str, Vec<u8>)],
+    seq_counter: &AtomicU64,
+    mut write_file: W,
+) -> Result<()>
+where
+    W: FnMut(&str, &Path, &mut std::fs::File, &[u8]) -> std::io::Result<()>,
+{
+    let pid = std::process::id();
+    let call_seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+    let mut staged: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(files.len());
+    for (name, bytes) in files {
+        let (path, mut file) = match open_staging_file(dir, name, pid, seq_counter, call_seq) {
+            Ok(pair) => pair,
+            Err(e) => {
+                cleanup_staged(staged.iter().map(|(p, _)| p.as_path()));
+                return Err(e);
+            }
+        };
+        let write_res = write_file(name, &path, &mut file, bytes)
+            .with_context(|| format!("writing {}", path.display()));
+        drop(file);
+        staged.push((path, dir.join(name)));
+        if let Err(e) = write_res {
+            cleanup_staged(staged.iter().map(|(p, _)| p.as_path()));
+            return Err(e);
+        }
+    }
+    for (i, (tmp_path, to)) in staged.iter().enumerate() {
+        if let Err(e) =
+            std::fs::rename(tmp_path, to).with_context(|| format!("replacing {}", to.display()))
+        {
+            cleanup_staged(staged[i..].iter().map(|(p, _)| p.as_path()));
+            return Err(e);
+        }
     }
     Ok(())
 }
@@ -2086,33 +2154,257 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_scan_stopped_between_files_leaves_the_earlier_scan_whole() {
-        let dir = tempfile::tempdir().unwrap();
-        write_outputs(dir.path(), &outputs("1")).unwrap();
-        // The second file cannot be written: a directory holds its
-        // temporary name. The scan stops after writing the first file.
-        let blocker = dir
-            .path()
-            .join(format!(".findings.jsonl.{}.tmp", std::process::id()));
-        std::fs::create_dir(&blocker).unwrap();
-        assert!(write_outputs(dir.path(), &outputs("2")).is_err());
-        assert_eq!(
-            read_outputs(dir.path()),
-            ["sessions 1\n", "findings 1\n", "scan 1\n"]
-        );
-        std::fs::remove_dir(&blocker).unwrap();
-        let left: Vec<_> = std::fs::read_dir(dir.path())
+    fn leftover_temps(dir: &Path) -> Vec<String> {
+        let mut left: Vec<_> = std::fs::read_dir(dir)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .filter(|n| n.ends_with(".tmp"))
             .collect();
+        left.sort();
+        left
+    }
+
+    #[test]
+    fn a_scan_stopped_between_files_leaves_the_earlier_scan_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        write_outputs(dir.path(), &outputs("1")).unwrap();
+        let seq = AtomicU64::new(0);
+        // The second file fails while writing after its unique temp file is
+        // created. Both the first and second temp files must be cleaned up,
+        // leaving the earlier scan whole.
+        let err = write_outputs_with(
+            dir.path(),
+            &outputs("2"),
+            &seq,
+            |name, _path, file, bytes| {
+                if name == "findings.jsonl" {
+                    file.write_all(b"partial")?;
+                    return Err(std::io::Error::other("simulated write failure"));
+                }
+                file.write_all(bytes).and_then(|()| file.sync_all())
+            },
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            read_outputs(dir.path()),
+            ["sessions 1\n", "findings 1\n", "scan 1\n"]
+        );
+        let left = leftover_temps(dir.path());
         assert!(left.is_empty(), "temporary files left: {left:?}");
         write_outputs(dir.path(), &outputs("3")).unwrap();
         assert_eq!(
             read_outputs(dir.path()),
             ["sessions 3\n", "findings 3\n", "scan 3\n"]
         );
+    }
+
+    #[test]
+    fn write_outputs_retries_staging_collisions_and_bounds_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        let seq = AtomicU64::new(0);
+
+        // Pre-populate the first candidate staging path for findings.jsonl.
+        // create_new must skip it without clobbering or deleting it.
+        let sentinel = dir.path().join(format!(".findings.jsonl.{pid}.0.tmp"));
+        std::fs::write(&sentinel, b"external temp file\n").unwrap();
+
+        let mut seen = Vec::new();
+        write_outputs_with(
+            dir.path(),
+            &outputs("1"),
+            &seq,
+            |_name, path, file, bytes| {
+                seen.push(path.to_path_buf());
+                file.write_all(bytes).and_then(|()| file.sync_all())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_outputs(dir.path()),
+            ["sessions 1\n", "findings 1\n", "scan 1\n"]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "external temp file\n"
+        );
+        assert_ne!(seen[1], sentinel);
+        assert_eq!(
+            seen[1],
+            dir.path().join(format!(".findings.jsonl.{pid}.1.tmp"))
+        );
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Exhausting MAX_STAGING_ATTEMPTS removes earlier staged temps and
+        // preserves both the previous scan and the pre-existing colliding files.
+        let bounded_seq = AtomicU64::new(100);
+        let mut blockers = Vec::new();
+        for offset in 0..MAX_STAGING_ATTEMPTS as u64 {
+            let p = dir
+                .path()
+                .join(format!(".findings.jsonl.{pid}.{}.tmp", 100 + offset));
+            std::fs::write(&p, b"blocker").unwrap();
+            blockers.push(p);
+        }
+        let err = write_outputs_with(
+            dir.path(),
+            &outputs("2"),
+            &bounded_seq,
+            |_name, _path, file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            read_outputs(dir.path()),
+            ["sessions 1\n", "findings 1\n", "scan 1\n"]
+        );
+        for p in &blockers {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), "blocker");
+            std::fs::remove_file(p).unwrap();
+        }
+        let left = leftover_temps(dir.path());
+        assert!(left.is_empty(), "temporary files left: {left:?}");
+    }
+
+    #[test]
+    fn write_outputs_removes_remaining_temps_on_rename_failure() {
+        // Rename failure on the second file must remove both the failed
+        // temp file and the third uncommitted temp file.
+        let dir = tempfile::tempdir().unwrap();
+        write_outputs(dir.path(), &outputs("1")).unwrap();
+        std::fs::remove_file(dir.path().join("findings.jsonl")).unwrap();
+        std::fs::create_dir(dir.path().join("findings.jsonl")).unwrap();
+
+        let err = write_outputs(dir.path(), &outputs("2"));
+        assert!(err.is_err());
+        let left = leftover_temps(dir.path());
+        assert!(
+            left.is_empty(),
+            "temporary files left after rename error: {left:?}"
+        );
+
+        // Rename failure on the first file removes all three staged temp files
+        // and leaves the remaining targets untouched.
+        let dir2 = tempfile::tempdir().unwrap();
+        write_outputs(dir2.path(), &outputs("1")).unwrap();
+        std::fs::remove_file(dir2.path().join("sessions.jsonl")).unwrap();
+        std::fs::create_dir(dir2.path().join("sessions.jsonl")).unwrap();
+
+        let err = write_outputs(dir2.path(), &outputs("2"));
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir2.path().join("findings.jsonl")).unwrap(),
+            "findings 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir2.path().join("scan.json")).unwrap(),
+            "scan 1\n"
+        );
+        let left2 = leftover_temps(dir2.path());
+        assert!(
+            left2.is_empty(),
+            "temporary files left after first-file rename error: {left2:?}"
+        );
+    }
+
+    #[test]
+    fn write_outputs_uses_unique_staging_across_repeated_and_concurrent_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let seq = AtomicU64::new(0);
+        let mut repeated_paths = HashSet::new();
+        for i in 0..5 {
+            write_outputs_with(
+                dir.path(),
+                &outputs(&i.to_string()),
+                &seq,
+                |_name, path, file, bytes| {
+                    assert!(
+                        repeated_paths.insert(path.to_path_buf()),
+                        "duplicate staging path: {}",
+                        path.display()
+                    );
+                    file.write_all(bytes).and_then(|()| file.sync_all())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(repeated_paths.len(), 15);
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Concurrent threads targeting the same output directory must never
+        // collide on temp paths, clobber each other's bytes, or leak .tmp files.
+        let threads = 8usize;
+        let iters = 10usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let observed = std::sync::Arc::new(Mutex::new(HashSet::<PathBuf>::new()));
+        let shared_seq = std::sync::Arc::new(AtomicU64::new(0));
+        let expected_sessions: HashSet<String> = (0..threads)
+            .flat_map(|t| (0..iters).map(move |i| format!("sessions t{t}-i{i}\n")))
+            .collect();
+        let expected_findings: HashSet<String> = (0..threads)
+            .flat_map(|t| (0..iters).map(move |i| format!("findings t{t}-i{i}\n")))
+            .collect();
+        let expected_scans: HashSet<String> = (0..threads)
+            .flat_map(|t| (0..iters).map(move |i| format!("scan t{t}-i{i}\n")))
+            .collect();
+
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let dir_path = dir.path();
+                let barrier = barrier.clone();
+                let observed = observed.clone();
+                let shared_seq = shared_seq.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..iters {
+                        let tag = format!("t{t}-i{i}");
+                        write_outputs_with(
+                            dir_path,
+                            &outputs(&tag),
+                            &shared_seq,
+                            |_name, path, file, bytes| {
+                                assert!(
+                                    observed.lock().unwrap().insert(path.to_path_buf()),
+                                    "concurrent staging path collision: {}",
+                                    path.display()
+                                );
+                                file.write_all(bytes).and_then(|()| file.sync_all())
+                            },
+                        )
+                        .unwrap();
+                    }
+                });
+            }
+        });
+
+        assert_eq!(observed.lock().unwrap().len(), threads * iters * 3);
+        let final_files = read_outputs(dir.path());
+        assert!(expected_sessions.contains(&final_files[0]));
+        assert!(expected_findings.contains(&final_files[1]));
+        assert!(expected_scans.contains(&final_files[2]));
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Exercise the public write_outputs entrypoint directly across threads too.
+        let barrier2 = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let dir_path = dir.path();
+                let barrier2 = barrier2.clone();
+                s.spawn(move || {
+                    barrier2.wait();
+                    for i in 0..iters {
+                        let tag = format!("t{t}-i{i}");
+                        write_outputs(dir_path, &outputs(&tag)).unwrap();
+                    }
+                });
+            }
+        });
+        let final_files2 = read_outputs(dir.path());
+        assert!(expected_sessions.contains(&final_files2[0]));
+        assert!(expected_findings.contains(&final_files2[1]));
+        assert!(expected_scans.contains(&final_files2[2]));
+        assert!(leftover_temps(dir.path()).is_empty());
     }
 
     #[test]
