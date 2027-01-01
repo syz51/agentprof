@@ -59,6 +59,8 @@ Stdout gets a short text summary. With `--format jsonl`, it gets the findings in
 
 The detector threshold flags are listed under [Rules](rules.md#rules).
 
+> **Note (Claude support):** Read-only historical Claude transcript support (`--claude-dir`, `--billing-log`, and related parsing) is retained, but it is untested against live Claude—the maintainer does not use Claude and does not intend to test anything using Claude. Users and contributors may use or adapt Claude support as they see fit.
+
 ### Discovery and `cockpit-paths.toml`
 
 `agentprof` is cockpit-agnostic and requires zero T3 installation. By default, `scan` loads `~/.config/agents/cockpit-paths.toml` (`schema_version = 1`), merged with an optional host-local overlay `~/.local/state/agents/cockpit-paths.local.toml` (matched by cockpit `id`, so a host can toggle `enabled = false` on `t3` or `enabled = true` on `orca` without code edits):
