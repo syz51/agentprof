@@ -2,6 +2,8 @@
 
 A read-only profiler for coding-agent sessions—Antigravity (standalone CLI, Orca, T3 Code, and headless `agent-board` ACP), plus Claude Code, Codex, and T3 Code orchestration. It measures wall/active time, tokens, and API-equivalent cost from local records, attributes subagent and `run_workflow` child trees, and flags wasteful or risky patterns with file-and-line or row citations.
 
+> **Note (Claude support):** Read-only historical Claude transcript support is retained, but it is untested against live Claude—the maintainer does not use Claude and does not intend to test anything using Claude. Users and contributors may use or adapt Claude support as they see fit.
+
 Design rules:
 
 - **Traceable.** Every number comes from named source records, and every finding cites a file and line or a database row.
