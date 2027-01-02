@@ -59,8 +59,7 @@ fn main() -> ExitCode {
         Cmd::Scan(a) => scan::run(&a).map(|o| if o.errors > 0 { 1 } else { 0 }),
         Cmd::Report { dir, out, top } => report::render(&dir, top).and_then(|md| {
             match out {
-                Some(p) => std::fs::write(&p, md)
-                    .map_err(|e| anyhow::anyhow!("writing {}: {e}", p.display()))?,
+                Some(p) => scan::write_file_atomic(&p, md.as_bytes())?,
                 None => {
                     use std::io::Write as _;
                     let mut out = std::io::stdout().lock();

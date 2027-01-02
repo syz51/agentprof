@@ -2084,6 +2084,74 @@ fn open_staging_file(
     unreachable!("MAX_STAGING_ATTEMPTS > 0")
 }
 
+/// Splits `path` into the sibling directory for staging and the file name
+/// stem used in the temporary filename. Bare relative paths (whose `parent()`
+/// is empty) stage in `.`.
+fn split_atomic_target(path: &Path) -> Result<(&Path, std::borrow::Cow<'_, str>)> {
+    let has_trailing_sep = path
+        .as_os_str()
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|&b| std::path::is_separator(b as char));
+    if has_trailing_sep {
+        bail!("writing {}: path refers to a directory", path.display());
+    }
+    let Some(file_name) = path.file_name() else {
+        bail!("writing {}: path has no file name", path.display());
+    };
+    let dir = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    Ok((dir, file_name.to_string_lossy()))
+}
+
+/// Atomically writes `bytes` to `path` by staging into a unique sibling temp
+/// file (`create_new`), writing and calling `sync_all()` before closing, and
+/// renaming into place. Any write, sync, or rename error removes only the
+/// staged temp file created by this call without clobbering or deleting
+/// pre-existing colliding `.tmp` files.
+pub(crate) fn write_file_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_file_atomic_with(
+        path,
+        bytes,
+        &STAGING_SEQ,
+        |_tmp_path, file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()),
+        |from, to| std::fs::rename(from, to),
+    )
+}
+
+fn write_file_atomic_with<W, R>(
+    path: &Path,
+    bytes: &[u8],
+    seq_counter: &AtomicU64,
+    mut write_file: W,
+    mut rename_file: R,
+) -> Result<()>
+where
+    W: FnMut(&Path, &mut std::fs::File, &[u8]) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let (dir, name) = split_atomic_target(path)?;
+    let pid = std::process::id();
+    let call_seq = seq_counter.fetch_add(1, Ordering::Relaxed);
+    let (tmp_path, mut file) = open_staging_file(dir, &name, pid, seq_counter, call_seq)?;
+    let write_res = write_file(&tmp_path, &mut file, bytes)
+        .with_context(|| format!("writing {}", tmp_path.display()));
+    drop(file);
+    if let Err(e) = write_res {
+        cleanup_staged([tmp_path.as_path()]);
+        return Err(e);
+    }
+    if let Err(e) =
+        rename_file(&tmp_path, path).with_context(|| format!("replacing {}", path.display()))
+    {
+        cleanup_staged([tmp_path.as_path()]);
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// Writes one scan's files into `dir` so that a stop never leaves a mix of
 /// two scans: every file goes to a unique hidden temporary name first
 /// (`create_new`), and the files are renamed into place only after all of
@@ -2404,6 +2472,192 @@ mod tests {
         assert!(expected_sessions.contains(&final_files2[0]));
         assert!(expected_findings.contains(&final_files2[1]));
         assert!(expected_scans.contains(&final_files2[2]));
+        assert!(leftover_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn split_atomic_target_resolves_bare_relative_and_rejects_non_files() {
+        let (dir, name) = split_atomic_target(Path::new("report.md")).unwrap();
+        assert_eq!(dir, Path::new("."));
+        assert_eq!(name.as_ref(), "report.md");
+
+        let (dir, name) = split_atomic_target(Path::new("./report.md")).unwrap();
+        assert_eq!(dir, Path::new("."));
+        assert_eq!(name.as_ref(), "report.md");
+
+        let (dir, name) = split_atomic_target(Path::new("sub/report.md")).unwrap();
+        assert_eq!(dir, Path::new("sub"));
+        assert_eq!(name.as_ref(), "report.md");
+
+        let (dir, name) = split_atomic_target(Path::new("/work/report.md")).unwrap();
+        assert_eq!(dir, Path::new("/work"));
+        assert_eq!(name.as_ref(), "report.md");
+
+        for bad in ["", "/", ".", "..", "sub/..", "dir/"] {
+            assert!(
+                split_atomic_target(Path::new(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_file_atomic_creates_and_overwrites_without_temp_leftovers() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("report.md");
+
+        write_file_atomic(&target, b"# Report v1\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# Report v1\n");
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        write_file_atomic(&target, b"# Report v2\nlonger body\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "# Report v2\nlonger body\n"
+        );
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Concurrent atomic writes to the same file never collide on temp paths,
+        // never leave partial bytes, and never leak .tmp files.
+        let threads = 8usize;
+        let iters = 10usize;
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(threads));
+        let expected: HashSet<String> = (0..threads)
+            .flat_map(|t| (0..iters).map(move |i| format!("# Report t{t}-i{i}\n")))
+            .collect();
+        std::thread::scope(|s| {
+            for t in 0..threads {
+                let target = target.as_path();
+                let barrier = barrier.clone();
+                s.spawn(move || {
+                    barrier.wait();
+                    for i in 0..iters {
+                        let body = format!("# Report t{t}-i{i}\n");
+                        write_file_atomic(target, body.as_bytes()).unwrap();
+                    }
+                });
+            }
+        });
+        let final_body = std::fs::read_to_string(&target).unwrap();
+        assert!(
+            expected.contains(&final_body),
+            "unexpected body: {final_body:?}"
+        );
+        assert!(leftover_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_file_atomic_retries_collisions_preserves_sentinel_and_bounds_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("report.md");
+        let pid = std::process::id();
+        let seq = AtomicU64::new(0);
+
+        // Pre-populate the first candidate staging path. create_new must skip
+        // it without clobbering or deleting it.
+        let sentinel = dir.path().join(format!(".report.md.{pid}.0.tmp"));
+        std::fs::write(&sentinel, b"external temp file\n").unwrap();
+
+        let mut seen = Vec::new();
+        write_file_atomic_with(
+            &target,
+            b"# Report 1\n",
+            &seq,
+            |tmp_path, file, bytes| {
+                seen.push(tmp_path.to_path_buf());
+                file.write_all(bytes).and_then(|()| file.sync_all())
+            },
+            |from, to| std::fs::rename(from, to),
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# Report 1\n");
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "external temp file\n"
+        );
+        assert_eq!(seen.len(), 1);
+        assert_ne!(seen[0], sentinel);
+        assert_eq!(seen[0], dir.path().join(format!(".report.md.{pid}.1.tmp")));
+        std::fs::remove_file(&sentinel).unwrap();
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Exhausting MAX_STAGING_ATTEMPTS preserves the existing target file
+        // and all pre-existing colliding temp files, with zero extra leftovers.
+        let bounded_seq = AtomicU64::new(200);
+        let mut blockers = Vec::new();
+        for offset in 0..MAX_STAGING_ATTEMPTS as u64 {
+            let p = dir
+                .path()
+                .join(format!(".report.md.{pid}.{}.tmp", 200 + offset));
+            std::fs::write(&p, b"blocker").unwrap();
+            blockers.push(p);
+        }
+        let err = write_file_atomic_with(
+            &target,
+            b"# Report 2\n",
+            &bounded_seq,
+            |_tmp_path, file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()),
+            |from, to| std::fs::rename(from, to),
+        );
+        assert!(err.is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "# Report 1\n");
+        for p in &blockers {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), "blocker");
+            std::fs::remove_file(p).unwrap();
+        }
+        assert!(leftover_temps(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn write_file_atomic_preserves_existing_file_on_write_and_rename_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("report.md");
+        write_file_atomic(&target, b"original report\n").unwrap();
+
+        // A write/sync failure after partial writes must clean up its temp file
+        // and leave the existing target untouched.
+        let seq = AtomicU64::new(0);
+        let err = write_file_atomic_with(
+            &target,
+            b"new report\n",
+            &seq,
+            |_tmp_path, file, _bytes| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated write failure"))
+            },
+            |from, to| std::fs::rename(from, to),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original report\n"
+        );
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // A rename failure after write+sync must remove the staged temp file
+        // and preserve the existing target untouched.
+        let err = write_file_atomic_with(
+            &target,
+            b"new report\n",
+            &seq,
+            |_tmp_path, file, bytes| file.write_all(bytes).and_then(|()| file.sync_all()),
+            |_from, _to| Err(std::io::Error::other("simulated rename failure")),
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "original report\n"
+        );
+        assert!(leftover_temps(dir.path()).is_empty());
+
+        // Real OS rename failure (target is a directory) cleans up its temp
+        // file without touching the directory.
+        let dir_target = dir.path().join("occupied");
+        std::fs::create_dir(&dir_target).unwrap();
+        let err = write_file_atomic(&dir_target, b"new report\n");
+        assert!(err.is_err());
+        assert!(dir_target.is_dir());
         assert!(leftover_temps(dir.path()).is_empty());
     }
 
