@@ -3149,3 +3149,99 @@ fn scan_emits_step_kinds_compaction_details_turn_triggers_and_antigravity_cache_
     );
     assert!(md.contains("Antigravity cache busts"), "{md}");
 }
+
+#[test]
+fn report_out_writes_atomically_for_absolute_and_bare_relative_paths() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let claude = claude_tree(root);
+    let scan_dir = root.join("scan-out");
+    let res = scan(
+        root,
+        &[
+            "--project",
+            "/work/proj",
+            "--out",
+            scan_dir.to_str().unwrap(),
+            "--claude-dir",
+            claude.to_str().unwrap(),
+            "--codex-db",
+            "/nonexistent/a.sqlite",
+            "--t3-db",
+            "/nonexistent/b.sqlite",
+        ],
+    );
+    assert_eq!(res.status.code(), Some(0));
+
+    let bin = env!("CARGO_BIN_EXE_agentprof");
+    let expected = report(&scan_dir);
+
+    let leftover_temps = |dir: &Path| -> Vec<String> {
+        let mut left: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        left.sort();
+        left
+    };
+
+    // Absolute output path: initial write and atomic overwrite of existing file.
+    let abs_dir = root.join("abs");
+    std::fs::create_dir(&abs_dir).unwrap();
+    let abs_out = abs_dir.join("report.md");
+    std::fs::write(&abs_out, "stale report\n").unwrap();
+    let st = Command::new(bin)
+        .arg("report")
+        .arg(&scan_dir)
+        .arg("--out")
+        .arg(&abs_out)
+        .output()
+        .unwrap();
+    assert_eq!(
+        st.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(st.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&abs_out).unwrap(), expected);
+    assert!(leftover_temps(&abs_dir).is_empty());
+
+    // Bare relative output path: parent() is empty ("") and must resolve to ".".
+    let rel_dir = root.join("rel");
+    std::fs::create_dir(&rel_dir).unwrap();
+    let rel_out = rel_dir.join("report.md");
+    std::fs::write(&rel_out, "stale relative report\n").unwrap();
+    let st = Command::new(bin)
+        .current_dir(&rel_dir)
+        .arg("report")
+        .arg(&scan_dir)
+        .args(["--out", "report.md"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        st.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(st.stdout.is_empty());
+    assert_eq!(std::fs::read_to_string(&rel_out).unwrap(), expected);
+    assert!(leftover_temps(&rel_dir).is_empty());
+
+    // Rename failure (destination is an existing directory) fails cleanly with
+    // exit code 2 and leaves zero .tmp files behind.
+    let occupied = rel_dir.join("occupied");
+    std::fs::create_dir(&occupied).unwrap();
+    let st = Command::new(bin)
+        .current_dir(&rel_dir)
+        .arg("report")
+        .arg(&scan_dir)
+        .args(["--out", "occupied"])
+        .output()
+        .unwrap();
+    assert_eq!(st.status.code(), Some(2));
+    assert!(occupied.is_dir());
+    assert!(leftover_temps(&rel_dir).is_empty());
+}
